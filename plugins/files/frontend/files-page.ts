@@ -10,6 +10,8 @@ import { announcePageReady } from '../../../frontend/src/utils/page-ready';
 import { isSettingsHash } from '../../../frontend/src/utils/routes';
 import '../../../frontend/src/components/app-header';
 import '../../../frontend/src/components/alps-icon-btn';
+import '../../../frontend/src/components/ui-prompt';
+import '../../../frontend/src/components/ui-confirm';
 
 /** One row of a folder listing, as GET /files/list answers it. */
 interface Entry {
@@ -116,6 +118,16 @@ export class FilesPage extends LitElement {
   @state() private treeWidth = 300;
   @state() private dragging = false;
   @state() private isMobile = window.innerWidth <= 768;
+  /** The folder a New folder prompt is open for. */
+  @state() private newFolderIn: string | null = null;
+  @state() private newFolderError = '';
+  /** An upload that met a name already taken, waiting on Replace or Cancel. */
+  @state() private replaceAsk: { dir: string; files: File[]; name: string } | null = null;
+  /** A line under the tree: what an upload or a new folder did. */
+  @state() private status: { text: string; error?: boolean } | null = null;
+  /** The folder a drag is over, lit as the drop's target. */
+  @state() private dropTarget: string | null = null;
+  @state() private uploading = false;
 
   /** Whose width and open folders were read in; see restoreFor. */
   private restoredFor = '';
@@ -169,6 +181,17 @@ export class FilesPage extends LitElement {
     try {
       const r = await fetchWithTimeout(`/files/list?path=${encodeURIComponent(path)}`);
       if (r.ok) next = { state: 'ready', entries: (await r.json()).entries as Entry[] };
+      if (r.status === 404 && path !== '/') {
+        // A remembered folder that has gone: forget it instead of showing an error.
+        const listings = new Map(this.listings);
+        listings.delete(path);
+        this.listings = listings;
+        const expanded = new Set(this.expanded);
+        expanded.delete(path);
+        this.expanded = expanded;
+        this.saveExpanded();
+        return next;
+      }
     } catch (e) {
       console.error('files: listing failed', e);
     }
@@ -318,6 +341,127 @@ export class FilesPage extends LitElement {
     void this.updateComplete.then(() => this.focusedRow()?.scrollIntoView({ block: 'nearest' }));
   }
 
+  // ---- upload and new folder ----
+
+  /** Where an upload or a new folder goes: the focused folder, or the focused file's folder. */
+  private targetDir(): string {
+    const rows = this.visibleRows();
+    const r = rows.find((x) => x.entry.path === this.focused);
+    if (!r) return '/';
+    return r.entry.isDir ? r.entry.path : r.parent;
+  }
+
+  private dirLabel(dir: string) {
+    return dir === '/' ? this.t('files.teamFolder', 'Team folder') : dir.slice(dir.lastIndexOf('/') + 1);
+  }
+
+  /** Shows a folder's fresh contents, opened. */
+  private async refresh(dir: string) {
+    if (dir !== '/') {
+      this.expanded = new Set(this.expanded).add(dir);
+      this.saveExpanded();
+    }
+    await this.load(dir);
+  }
+
+  private pickFiles() {
+    const input = this.renderRoot.querySelector<HTMLInputElement>('input.picker');
+    if (!input) return;
+    input.dataset.dir = this.targetDir();
+    input.value = '';
+    input.click();
+  }
+
+  private onPicked(ev: Event) {
+    const input = ev.target as HTMLInputElement;
+    const files = Array.from(input.files ?? []);
+    if (files.length) void this.upload(input.dataset.dir || '/', files);
+  }
+
+  private async upload(dir: string, files: File[], overwrite = false) {
+    this.replaceAsk = null;
+    this.uploading = true;
+    const n = files.length;
+    this.status = { text: this.t('files.uploading', 'Uploading…') + ` ${n === 1 ? files[0].name : n + ' files'}` };
+    const body = new FormData();
+    for (const f of files) body.append('file', f, f.name);
+    try {
+      const r = await fetchWithTimeout(
+        `/files/upload?path=${encodeURIComponent(dir)}${overwrite ? '&overwrite=1' : ''}`,
+        { method: 'POST', body },
+        30 * 60 * 1000,
+      );
+      if (r.status === 409) {
+        const { name } = await r.json();
+        this.status = null;
+        this.replaceAsk = { dir, files, name };
+        await this.refresh(dir); // files before the clash were saved
+        return;
+      }
+      if (!r.ok) {
+        const msg = (await r.json().catch(() => ({})))?.error;
+        this.status = { text: `${this.t('files.uploadFailed', 'Upload failed')}${msg ? ': ' + msg : ''}`, error: true };
+        return;
+      }
+      await this.refresh(dir);
+      this.status = { text: `${this.t('files.uploaded', 'Uploaded to')} ${this.dirLabel(dir)}: ${n === 1 ? files[0].name : n + ' files'}` };
+    } catch (e) {
+      console.error('files: upload failed', e);
+      this.status = { text: this.t('files.uploadFailed', 'Upload failed'), error: true };
+    } finally {
+      this.uploading = false;
+    }
+  }
+
+  private async createFolder(name: string) {
+    const dir = this.newFolderIn ?? '/';
+    this.newFolderError = '';
+    const r = await fetchWithTimeout('/files/folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: dir, name: name.trim() }),
+    }).catch(() => null);
+    if (!r || !r.ok) {
+      this.newFolderError = r?.status === 409
+        ? this.t('files.folderExists', 'Something with that name is already there')
+        : r?.status === 400
+          ? this.t('files.badName', 'That name cannot be used')
+          : this.t('files.folderFailed', 'Could not create the folder');
+      return;
+    }
+    const made = (await r.json()) as Entry;
+    this.newFolderIn = null;
+    await this.refresh(dir);
+    this.focused = made.path;
+    this.status = { text: `${this.t('files.folderCreated', 'Created folder')} ${made.name}` };
+  }
+
+  // Dropping files: a folder row takes them, a file row gives them to its folder,
+  // the space below the rows gives them to the team folder.
+  private dropDirFor(ev: DragEvent): string | null {
+    if (!ev.dataTransfer || !Array.from(ev.dataTransfer.types).includes('Files')) return null;
+    const rowEl = (ev.composedPath() as HTMLElement[]).find((el) => el instanceof HTMLElement && el.dataset?.path !== undefined);
+    if (!rowEl) return '/';
+    return rowEl.dataset.dir === 'true' ? rowEl.dataset.path! : parentOf(rowEl.dataset.path!);
+  }
+
+  private onDragOver(ev: DragEvent) {
+    const dir = this.dropDirFor(ev);
+    if (dir === null) return;
+    ev.preventDefault();
+    ev.dataTransfer!.dropEffect = 'copy';
+    if (this.dropTarget !== dir) this.dropTarget = dir;
+  }
+
+  private onDrop(ev: DragEvent) {
+    const dir = this.dropDirFor(ev);
+    this.dropTarget = null;
+    if (dir === null) return;
+    ev.preventDefault();
+    const files = Array.from(ev.dataTransfer!.files);
+    if (files.length) void this.upload(dir, files);
+  }
+
   // ---- the divider ----
 
   private startDrag(ev: PointerEvent) {
@@ -370,10 +514,13 @@ export class FilesPage extends LitElement {
 
   private renderEntry(e: Entry, depth: number): TemplateResult {
     const open = e.isDir && this.expanded.has(e.path);
-    const classes = ['row', e.path === this.focused ? 'focused' : '', this.openFile?.path === e.path ? 'active' : ''].join(' ');
+    const classes = ['row', e.path === this.focused ? 'focused' : '', this.openFile?.path === e.path ? 'active' : '',
+      e.isDir && this.dropTarget === e.path ? 'drop' : ''].join(' ');
     return html`
       <div
         class=${classes}
+        data-path=${e.path}
+        data-dir=${String(e.isDir)}
         role="treeitem"
         aria-level=${depth + 1}
         aria-expanded=${e.isDir ? String(open) : nothing}
@@ -443,10 +590,22 @@ export class FilesPage extends LitElement {
            style=${this.isMobile ? '' : `--tree-width: ${this.treeWidth}px`}>
         <nav class="tree" role="tree" tabindex="0" aria-label=${this.t('navigation.files', 'Files')}
              @keydown=${this.onTreeKey}
-             @focus=${() => { if (!this.focused) this.focused = this.visibleRows()[0]?.entry.path ?? ''; }}>
-          <div class="tree-heading">${this.t('files.teamFolder', 'Team folder')}</div>
+             @focus=${() => { if (!this.focused) this.focused = this.visibleRows()[0]?.entry.path ?? ''; }}
+             @dragover=${this.onDragOver}
+             @dragleave=${(e: DragEvent) => { if (e.target === e.currentTarget) this.dropTarget = null; }}
+             @drop=${this.onDrop}>
+          <div class="tree-heading ${this.dropTarget === '/' ? 'drop' : ''}">
+            <span class="heading-label">${this.t('files.teamFolder', 'Team folder')}</span>
+            <alps-icon-btn icon="folderPlus" title=${`${this.t('files.newFolder', 'New folder')} (${this.dirLabel(this.targetDir())})`}
+              @click=${(e: Event) => { e.stopPropagation(); this.newFolderError = ''; this.newFolderIn = this.targetDir(); }}></alps-icon-btn>
+            <alps-icon-btn class="upload-btn" icon="downloadSimple" ?disabled=${this.uploading}
+              title=${`${this.t('files.upload', 'Upload files')} (${this.dirLabel(this.targetDir())})`}
+              @click=${(e: Event) => { e.stopPropagation(); this.pickFiles(); }}></alps-icon-btn>
+          </div>
           ${this.renderChildren('/', 0)}
+          <div class="tree-spacer"></div>
         </nav>
+        <input class="picker" type="file" multiple hidden @change=${this.onPicked} />
         ${this.isMobile ? nothing : html`
           <div class="divider ${this.dragging ? 'dragging' : ''}" role="separator" aria-orientation="vertical"
                aria-valuemin=${TREE_MIN} aria-valuemax=${TREE_MAX} aria-valuenow=${this.treeWidth} tabindex="0"
@@ -456,6 +615,24 @@ export class FilesPage extends LitElement {
         `}
         <main class="viewer">${this.renderViewer()}</main>
       </div>
+      ${this.status ? html`<div class="status ${this.status.error ? 'error' : ''}" role="status">
+        <span>${this.status.text}</span>
+        ${this.uploading ? nothing : html`<alps-icon-btn icon="x" title=${this.t('files.dismiss', 'Dismiss')} @click=${() => (this.status = null)}></alps-icon-btn>`}
+      </div>` : nothing}
+      ${this.newFolderIn !== null ? html`<ui-prompt
+          heading=${`${this.t('files.newFolder', 'New folder')} · ${this.dirLabel(this.newFolderIn)}`}
+          confirmText=${this.t('files.create', 'Create')}
+          .fields=${[{ id: 'name', label: this.t('files.folderName', 'Folder name'), autofocus: true }]}
+          .errors=${this.newFolderError ? { name: this.newFolderError } : {}}
+          @submit=${(e: CustomEvent) => void this.createFolder(String(e.detail.name ?? ''))}
+          @cancel=${() => (this.newFolderIn = null)}></ui-prompt>` : nothing}
+      ${this.replaceAsk ? html`<ui-confirm
+          heading=${this.t('files.replaceHeading', 'Replace file?')}
+          message=${`"${this.replaceAsk.name}" ${this.t('files.replaceMessage', 'is already in this folder. Replace it with the one you are uploading?')}`}
+          confirmText=${this.t('files.replace', 'Replace')}
+          isDanger
+          @confirm=${() => { const a = this.replaceAsk!; void this.upload(a.dir, a.files, true); }}
+          @cancel=${() => (this.replaceAsk = null)}></ui-confirm>` : nothing}
     `;
   }
 
@@ -485,13 +662,42 @@ export class FilesPage extends LitElement {
       user-select: none;
     }
     .tree-heading {
+      display: flex;
+      align-items: center;
+      gap: 2px;
       font-size: 11px;
       font-weight: 600;
       letter-spacing: 0.06em;
       text-transform: uppercase;
       color: var(--text-muted);
-      padding: 6px 12px 4px;
+      padding: 2px 4px 2px 12px;
+      min-height: 30px;
     }
+    .heading-label { flex: 1; }
+    .tree-heading alps-icon-btn { --icon-btn-size: 26px; }
+    .upload-btn { transform: rotate(180deg); }
+    .tree-spacer { min-height: 48px; }
+    .row.drop, .tree-heading.drop {
+      background: color-mix(in srgb, var(--accent-color, #005a9e) 22%, transparent);
+    }
+    .status {
+      position: fixed;
+      inset-block-end: 16px;
+      inset-inline-start: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      max-width: min(480px, calc(100vw - 32px));
+      padding: 6px 6px 6px 14px;
+      border-radius: var(--radius-md, 8px);
+      background: var(--toast-bg, #1f2937);
+      color: var(--toast-text, #fff);
+      border: 1px solid var(--toast-border, transparent);
+      box-shadow: var(--shadow-md);
+      font-size: 13px;
+      z-index: 50;
+    }
+    .status.error { border-color: var(--warning, #b45309); }
     .row {
       display: flex;
       align-items: center;

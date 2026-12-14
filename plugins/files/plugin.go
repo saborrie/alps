@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -50,6 +51,8 @@ func init() {
 		p := alps.GoPlugin{Name: name}
 		p.GET("/files/list", func(c *alps.Context) error { return handleList(c, cfg) })
 		p.GET("/files/content", func(c *alps.Context) error { return handleContent(c, cfg) })
+		p.POST("/files/upload", func(c *alps.Context) error { return handleUpload(c, cfg) })
+		p.POST("/files/folder", func(c *alps.Context) error { return handleNewFolder(c, cfg) })
 		return p.Loader()(s)
 	})
 }
@@ -255,4 +258,118 @@ func davError(err error) error {
 		}
 	}
 	return alps.NewHTTPError(http.StatusBadGateway, fmt.Sprintf("file server: %v", err))
+}
+
+// maxUpload caps one uploaded file.
+const maxUpload = 512 << 20
+
+// validName is a file or folder name a user may create: one path segment.
+func validName(n string) bool {
+	return n != "" && n != "." && n != ".." && len(n) <= 255 &&
+		!strings.ContainsAny(n, "/\\\x00") && strings.TrimSpace(n) == n
+}
+
+// handleUpload stores the multipart "file" parts in the folder ?path=. A name
+// already taken is refused with 409, unless ?overwrite=1.
+func handleUpload(c *alps.Context, cfg *config) error {
+	dir, err := cleanPath(c.QueryParam("path"))
+	if err != nil {
+		return err
+	}
+	overwrite := c.QueryParam("overwrite") == "1"
+	// Uploads take longer than ALPS's usual read deadline.
+	rc := http.NewResponseController(c.Response)
+	_ = rc.SetReadDeadline(time.Now().Add(30 * time.Minute))
+	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
+
+	mr, err := c.Request.MultipartReader()
+	if err != nil {
+		return alps.NewHTTPError(http.StatusBadRequest, "expected a multipart upload")
+	}
+	cl, err := cfg.client()
+	if err != nil {
+		return err
+	}
+	ctx := c.Request.Context()
+	var saved []entry
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return alps.NewHTTPError(http.StatusBadRequest, "upload interrupted")
+		}
+		if part.FormName() != "file" {
+			part.Close()
+			continue
+		}
+		name := path.Base(strings.ReplaceAll(part.FileName(), "\\", "/"))
+		if !validName(name) {
+			part.Close()
+			return alps.NewHTTPError(http.StatusBadRequest, "invalid file name")
+		}
+		target := path.Join(dir, name)
+		sp := cfg.serverPath(target, false)
+		if !overwrite {
+			if _, err := cl.Stat(ctx, sp); err == nil {
+				part.Close()
+				return c.JSON(http.StatusConflict, map[string]string{"error": "exists", "name": name})
+			}
+		}
+		wc, err := cl.Create(ctx, sp, nil)
+		if err != nil {
+			part.Close()
+			return davError(err)
+		}
+		n, copyErr := io.Copy(wc, io.LimitReader(part, maxUpload+1))
+		closeErr := wc.Close()
+		part.Close()
+		if n > maxUpload {
+			_ = cl.RemoveAll(ctx, sp)
+			return alps.NewHTTPError(http.StatusRequestEntityTooLarge, "file too large")
+		}
+		if copyErr != nil {
+			return alps.NewHTTPError(http.StatusBadRequest, "upload interrupted")
+		}
+		if closeErr != nil {
+			return davError(closeErr)
+		}
+		saved = append(saved, entry{Name: name, Path: target, Size: n, ModTime: time.Now().UTC()})
+	}
+	if len(saved) == 0 {
+		return alps.NewHTTPError(http.StatusBadRequest, "no file in the upload")
+	}
+	return c.JSON(http.StatusOK, map[string]interface{}{"saved": saved})
+}
+
+// handleNewFolder creates {"path": parent, "name": name}.
+func handleNewFolder(c *alps.Context, cfg *config) error {
+	var req struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	if err := c.BindJSON(&req); err != nil {
+		return c.RespondBindError(err)
+	}
+	dir, err := cleanPath(req.Path)
+	if err != nil {
+		return err
+	}
+	if !validName(req.Name) {
+		return alps.NewHTTPError(http.StatusBadRequest, "invalid folder name")
+	}
+	cl, err := cfg.client()
+	if err != nil {
+		return err
+	}
+	target := path.Join(dir, req.Name)
+	if err := cl.Mkdir(c.Request.Context(), cfg.serverPath(target, true)); err != nil {
+		var he *webdav.HTTPError
+		if errors.As(err, &he) && he.Code == http.StatusMethodNotAllowed {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "exists", "name": req.Name})
+		}
+		return davError(err)
+	}
+	return c.JSON(http.StatusOK, entry{Name: req.Name, Path: target, IsDir: true, ModTime: time.Now().UTC()})
 }

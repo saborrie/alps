@@ -11,6 +11,21 @@ export default {
         noPreview: 'No preview for this kind of file',
         download: 'Download',
         back: 'Back to files',
-        resize: 'Resize the folder list'
+        resize: 'Resize the folder list',
+        newFolder: 'New folder',
+        folderName: 'Folder name',
+        create: 'Create',
+        folderCreated: 'Created folder',
+        folderExists: 'Something with that name is already there',
+        badName: 'That name cannot be used',
+        folderFailed: 'Could not create the folder',
+        upload: 'Upload files',
+        uploading: 'Uploading…',
+        uploaded: 'Uploaded to',
+        uploadFailed: 'Upload failed',
+        replaceHeading: 'Replace file?',
+        replaceMessage: 'is already in this folder. Replace it with the one you are uploading?',
+        replace: 'Replace',
+        dismiss: 'Dismiss'
     }
 };
