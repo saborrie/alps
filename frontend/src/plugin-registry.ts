@@ -256,7 +256,7 @@ class PluginRegistry {
         // behavior.
         if (!this.isEnabled(pluginName)) return false;
         if (this.activePlugins) return this.activePlugins.has(pluginName);
-        return (pluginName !== 'caldav' && pluginName !== 'carddav')
+        return (pluginName !== 'caldav' && pluginName !== 'carddav' && pluginName !== 'files')
             || this.rememberedActive?.has(pluginName) === true;
     }
 
@@ -280,7 +280,7 @@ class PluginRegistry {
 
     /** Apply a saved/reset connection before the next /session read returns,
      * so removing an endpoint cannot mount a new page against no server. */
-    setDAVConnectionConfigured(service: 'caldav' | 'carddav', configured: boolean) {
+    setDAVConnectionConfigured(service: 'caldav' | 'carddav' | 'files', configured: boolean) {
         const active = new Set(this.activePlugins ?? this.enabledPlugins ?? []);
         if (configured) active.add(service);
         else active.delete(service);

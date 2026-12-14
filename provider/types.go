@@ -557,9 +557,11 @@ type AddressResolver interface {
 
 // Service names understood by ServiceRouter.
 const (
-	ServiceSMTP        = "smtp"
-	ServiceCardDAV     = "carddav"
-	ServiceCalDAV      = "caldav"
+	ServiceSMTP    = "smtp"
+	ServiceCardDAV = "carddav"
+	ServiceCalDAV  = "caldav"
+	// ServiceFiles is the files plugin's plain WebDAV folder.
+	ServiceFiles       = "files"
 	ServiceManageSieve = "managesieve"
 	ServicePassword    = "password"
 )

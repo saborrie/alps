@@ -326,7 +326,7 @@ export class AppRoot extends LitElement {
 
   private _handleDAVConnectionsUpdated = (event: Event) => {
     const { service, configured } = (event as CustomEvent).detail ?? {};
-    if (service !== 'caldav' && service !== 'carddav') return;
+    if (service !== 'caldav' && service !== 'carddav' && service !== 'files') return;
     // Kept pages can hold the previous server's objects and editors. A new
     // connection starts with fresh pages, including the mail reader's calendar
     // invitation banner, rather than carrying those objects into another DAV

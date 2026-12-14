@@ -24,7 +24,7 @@ func defaultDAVServer(ctx *alps.Context, service string) string {
 func activeSessionPlugins(ctx *alps.Context, loaded []string) []string {
 	active := make([]string, 0, len(loaded))
 	for _, name := range loaded {
-		if (name == provider.ServiceCalDAV || name == provider.ServiceCardDAV) && !ctx.Session.DAVConnectionConfigured(name, defaultDAVServer(ctx, name)) {
+		if (name == provider.ServiceCalDAV || name == provider.ServiceCardDAV || name == provider.ServiceFiles) && !ctx.Session.DAVConnectionConfigured(name, defaultDAVServer(ctx, name)) {
 			continue
 		}
 		active = append(active, name)
@@ -34,7 +34,7 @@ func activeSessionPlugins(ctx *alps.Context, loaded []string) []string {
 
 func handleDAVSettings(ctx *alps.Context) error {
 	service := ctx.Param("service")
-	if (service != provider.ServiceCalDAV && service != provider.ServiceCardDAV) || !slices.Contains(ctx.Server.LoadedPluginNames(), service) {
+	if (service != provider.ServiceCalDAV && service != provider.ServiceCardDAV && service != provider.ServiceFiles) || !slices.Contains(ctx.Server.LoadedPluginNames(), service) {
 		return ctx.JSON(http.StatusNotFound, map[string]string{"error": "dav_not_enabled"})
 	}
 	defaultServer := defaultDAVServer(ctx, service)

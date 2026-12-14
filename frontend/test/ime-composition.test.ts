@@ -100,6 +100,7 @@ describe('every handler that acts on Enter', () => {
     'plugins/caldav/frontend/tasks-list.ts',
     'plugins/carddav/frontend/contacts-categories.ts',
     'plugins/carddav/frontend/contacts-list.ts',
+    'plugins/files/frontend/files-page.ts',
   ];
   const sources = readSources();
   const handling = Object.keys(sources).filter((path) => /\.key\s*[!=]==\s*'Enter'|case 'Enter'/.test(sources[path])).sort();

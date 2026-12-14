@@ -14,7 +14,7 @@ import './ui-confirm';
 import './alps-loader';
 import { checkboxStyles } from '../utils/checkbox-styles';
 
-type Service = 'caldav' | 'carddav';
+type Service = 'caldav' | 'carddav' | 'files';
 
 interface ConnectionSettings {
   server: string;

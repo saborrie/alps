@@ -1,8 +1,10 @@
 // Package files is a Files tab over a plain WebDAV server (RFC 4918): browse a
 // folder tree and view or download its files.
 //
-// This first version signs in to the WebDAV server with one login set in the
-// config, the same for every ALPS user. Per-user logins come later.
+// The folder and login are each user's DAV connection for the "files" service
+// (Settings > Files), kept as Calendar's and Contacts' are; [plugin.files]
+// server is the default folder, used with the mail login when a user saved
+// none.
 package files
 
 import (
@@ -13,7 +15,6 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -21,19 +22,11 @@ import (
 	"time"
 
 	"github.com/migadu/alps"
+	"github.com/migadu/alps/provider"
 	"github.com/migadu/go-webdav"
 )
 
 const name = "files"
-
-// config is [plugin.files]: server is the WebDAV URL of the folder the tree
-// starts at; options.username with options.password or options.password_file
-// is the login.
-type config struct {
-	root     *url.URL
-	username string
-	password string
-}
 
 func init() {
 	alps.RegisterPluginLoader(func(s *alps.Server) ([]alps.Plugin, error) {
@@ -41,50 +34,63 @@ func init() {
 			return nil, nil
 		}
 		raw := s.Options.Plugins[name]
-		if raw.Server == "" {
+		// As Calendar and Contacts: a section without a server still loads,
+		// so each user can set up a folder of their own.
+		if raw.Server == "" && !raw.Enabled {
 			return nil, nil
 		}
-		cfg, err := parseConfig(raw)
-		if err != nil {
-			return nil, fmt.Errorf("files: %w", err)
+		if raw.Server != "" {
+			if u, err := url.Parse(raw.Server); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+				return nil, fmt.Errorf("files: server must be an http(s) URL, got %q", raw.Server)
+			}
 		}
 		p := alps.GoPlugin{Name: name}
-		p.GET("/files/list", func(c *alps.Context) error { return handleList(c, cfg) })
-		p.GET("/files/content", func(c *alps.Context) error { return handleContent(c, cfg) })
-		p.POST("/files/upload", func(c *alps.Context) error { return handleUpload(c, cfg) })
-		p.POST("/files/folder", func(c *alps.Context) error { return handleNewFolder(c, cfg) })
+		p.GET("/files/list", handleList)
+		p.GET("/files/content", handleContent)
+		p.POST("/files/upload", handleUpload)
+		p.POST("/files/folder", handleNewFolder)
 		return p.Loader()(s)
 	})
 }
 
-func parseConfig(raw alps.PluginConfig) (*config, error) {
-	u, err := url.Parse(raw.Server)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, fmt.Errorf("server must be an http(s) URL, got %q", raw.Server)
+// conn is one request's way to the user's folder.
+type conn struct {
+	cl   *webdav.Client
+	root *url.URL
+}
+
+// bulk lifts the time and size bounds a personal DAV server gets, for file
+// transfers; the request's own context ends them instead.
+var (
+	listing = alps.DAVClientLimits{ResponseBytes: 16 << 20, Timeout: 60 * time.Second}
+	bulk    = alps.DAVClientLimits{}
+)
+
+func connect(c *alps.Context, limits alps.DAVClientLimits) (*conn, error) {
+	def := c.Server.DAVDefaultServer(provider.ServiceFiles, c.Session.Username())
+	resolved, err := c.Session.ResolveDAVConnection(provider.ServiceFiles, def)
+	if err != nil {
+		return nil, alps.NewHTTPError(http.StatusBadGateway, "files_connection_unreadable")
+	}
+	if resolved.Server == "" {
+		return nil, alps.NewHTTPError(http.StatusNotFound, "files_not_configured")
+	}
+	u, err := url.Parse(resolved.Server)
+	if err != nil {
+		return nil, alps.NewHTTPError(http.StatusBadRequest, "files_invalid_server")
 	}
 	if !strings.HasSuffix(u.Path, "/") {
 		u.Path += "/"
 	}
-	cfg := &config{root: u}
-	str := func(k string) string { v, _ := raw.Options[k].(string); return v }
-	cfg.username = str("username")
-	cfg.password = str("password")
-	if f := str("password_file"); f != "" {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			return nil, fmt.Errorf("reading password_file: %w", err)
-		}
-		cfg.password = strings.TrimSpace(string(b))
+	hc, err := alps.DAVHTTPClientWith(resolved, limits)
+	if err != nil {
+		return nil, alps.NewHTTPError(http.StatusBadRequest, "files_invalid_server")
 	}
-	return cfg, nil
-}
-
-func (cfg *config) client() (*webdav.Client, error) {
-	var hc webdav.HTTPClient = &http.Client{Timeout: 60 * time.Second}
-	if cfg.username != "" {
-		hc = webdav.HTTPClientWithBasicAuth(hc, cfg.username, cfg.password)
+	cl, err := webdav.NewClient(hc, u.String())
+	if err != nil {
+		return nil, err
 	}
-	return webdav.NewClient(hc, cfg.root.String())
+	return &conn{cl: cl, root: u}, nil
 }
 
 // cleanPath turns the ?path= value into a path below the root: always
@@ -102,8 +108,8 @@ func cleanPath(p string) (string, error) {
 }
 
 // serverPath is the path to ask the server for: the root's own path plus p.
-func (cfg *config) serverPath(p string, dir bool) string {
-	sp := strings.TrimSuffix(cfg.root.Path, "/") + p
+func (dc *conn) serverPath(p string, dir bool) string {
+	sp := strings.TrimSuffix(dc.root.Path, "/") + p
 	if dir && !strings.HasSuffix(sp, "/") {
 		sp += "/"
 	}
@@ -119,23 +125,24 @@ type entry struct {
 	Type    string    `json:"type,omitempty"`
 }
 
-func handleList(c *alps.Context, cfg *config) error {
+func handleList(c *alps.Context) error {
 	p, err := cleanPath(c.QueryParam("path"))
 	if err != nil {
 		return err
 	}
-	cl, err := cfg.client()
+	dc, err := connect(c, listing)
 	if err != nil {
 		return err
 	}
+	cl := dc.cl
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
-	want := cfg.serverPath(p, true)
+	want := dc.serverPath(p, true)
 	infos, err := cl.ReadDir(ctx, want, false)
 	if err != nil {
 		return davError(err)
 	}
-	rootPath := strings.TrimSuffix(cfg.root.Path, "/")
+	rootPath := strings.TrimSuffix(dc.root.Path, "/")
 	out := []entry{}
 	for _, fi := range infos {
 		fp := strings.TrimSuffix(fi.Path, "/")
@@ -190,7 +197,7 @@ func contentType(name string) string {
 	return t
 }
 
-func handleContent(c *alps.Context, cfg *config) error {
+func handleContent(c *alps.Context) error {
 	p, err := cleanPath(c.QueryParam("path"))
 	if err != nil {
 		return err
@@ -198,13 +205,14 @@ func handleContent(c *alps.Context, cfg *config) error {
 	if p == "/" {
 		return alps.NewHTTPError(http.StatusBadRequest, "not a file")
 	}
-	cl, err := cfg.client()
+	dc, err := connect(c, bulk)
 	if err != nil {
 		return err
 	}
+	cl := dc.cl
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Minute)
 	defer cancel()
-	sp := cfg.serverPath(p, false)
+	sp := dc.serverPath(p, false)
 	fi, err := cl.Stat(ctx, sp)
 	if err != nil {
 		return davError(err)
@@ -271,7 +279,7 @@ func validName(n string) bool {
 
 // handleUpload stores the multipart "file" parts in the folder ?path=. A name
 // already taken is refused with 409, unless ?overwrite=1.
-func handleUpload(c *alps.Context, cfg *config) error {
+func handleUpload(c *alps.Context) error {
 	dir, err := cleanPath(c.QueryParam("path"))
 	if err != nil {
 		return err
@@ -286,10 +294,11 @@ func handleUpload(c *alps.Context, cfg *config) error {
 	if err != nil {
 		return alps.NewHTTPError(http.StatusBadRequest, "expected a multipart upload")
 	}
-	cl, err := cfg.client()
+	dc, err := connect(c, bulk)
 	if err != nil {
 		return err
 	}
+	cl := dc.cl
 	ctx := c.Request.Context()
 	var saved []entry
 	for {
@@ -310,7 +319,7 @@ func handleUpload(c *alps.Context, cfg *config) error {
 			return alps.NewHTTPError(http.StatusBadRequest, "invalid file name")
 		}
 		target := path.Join(dir, name)
-		sp := cfg.serverPath(target, false)
+		sp := dc.serverPath(target, false)
 		if !overwrite {
 			if _, err := cl.Stat(ctx, sp); err == nil {
 				part.Close()
@@ -344,7 +353,7 @@ func handleUpload(c *alps.Context, cfg *config) error {
 }
 
 // handleNewFolder creates {"path": parent, "name": name}.
-func handleNewFolder(c *alps.Context, cfg *config) error {
+func handleNewFolder(c *alps.Context) error {
 	var req struct {
 		Path string `json:"path"`
 		Name string `json:"name"`
@@ -359,12 +368,13 @@ func handleNewFolder(c *alps.Context, cfg *config) error {
 	if !validName(req.Name) {
 		return alps.NewHTTPError(http.StatusBadRequest, "invalid folder name")
 	}
-	cl, err := cfg.client()
+	dc, err := connect(c, listing)
 	if err != nil {
 		return err
 	}
+	cl := dc.cl
 	target := path.Join(dir, req.Name)
-	if err := cl.Mkdir(c.Request.Context(), cfg.serverPath(target, true)); err != nil {
+	if err := cl.Mkdir(c.Request.Context(), dc.serverPath(target, true)); err != nil {
 		var he *webdav.HTTPError
 		if errors.As(err, &he) && he.Code == http.StatusMethodNotAllowed {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "exists", "name": req.Name})

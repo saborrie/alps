@@ -2,7 +2,14 @@ export default {
     navigation: {
         files: 'Files'
     },
+    settings: {
+        dav: {
+            files: 'Files (WebDAV)'
+        }
+    },
     files: {
+        notConfigured: 'No folder is set up yet.',
+        setUp: 'Set up Files',
         teamFolder: 'Team folder',
         loading: 'Loading…',
         loadFailed: 'Could not load this folder',

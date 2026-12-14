@@ -4,7 +4,8 @@ import { consume } from '@lit/context';
 import { i18nContext, I18nStore } from '../../../frontend/src/store/i18n-store';
 import { settingsContext, SettingsStore } from '../../../frontend/src/store/settings-store';
 import { fetchWithTimeout } from '../../../frontend/src/utils/fetch-utils';
-import { renderIcon } from '../../../frontend/src/utils/ui';
+import { formatSize, renderIcon } from '../../../frontend/src/utils/ui';
+import { motionStyles } from '../../../frontend/src/utils/motion';
 import { endBoot, isBooting } from '../../../frontend/src/utils/boot-splash';
 import { announcePageReady } from '../../../frontend/src/utils/page-ready';
 import { isSettingsHash } from '../../../frontend/src/utils/routes';
@@ -50,11 +51,6 @@ function fileIcon(name: string): string {
   return 'file';
 }
 
-function formatSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
 
 /** The tree's width limits, and where the width and open folders are kept. */
 const TREE_MIN = 180;
@@ -128,6 +124,8 @@ export class FilesPage extends LitElement {
   /** The folder a drag is over, lit as the drop's target. */
   @state() private dropTarget: string | null = null;
   @state() private uploading = false;
+  /** The user has no folder: neither a default nor one of their own. */
+  @state() private notConfigured = false;
 
   /** Whose width and open folders were read in; see restoreFor. */
   private restoredFor = '';
@@ -181,6 +179,12 @@ export class FilesPage extends LitElement {
     try {
       const r = await fetchWithTimeout(`/files/list?path=${encodeURIComponent(path)}`);
       if (r.ok) next = { state: 'ready', entries: (await r.json()).entries as Entry[] };
+      if (r.status === 404 && path === '/') {
+        const body = await r.json().catch(() => ({}));
+        this.notConfigured = body?.error === 'files_not_configured';
+      } else if (path === '/') {
+        this.notConfigured = false;
+      }
       if (r.status === 404 && path !== '/') {
         // A remembered folder that has gone: forget it instead of showing an error.
         const listings = new Map(this.listings);
@@ -499,7 +503,7 @@ export class FilesPage extends LitElement {
 
   private renderChildren(path: string, depth: number): TemplateResult | typeof nothing {
     const l = this.listings.get(path);
-    const pad = `padding-inline-start: ${8 + depth * 12}px`;
+    const pad = `--depth: ${depth}`;
     if (!l || l.state === 'loading') {
       return html`<div class="row muted" style=${pad}>${this.t('files.loading', 'Loading…')}</div>`;
     }
@@ -526,7 +530,7 @@ export class FilesPage extends LitElement {
         aria-expanded=${e.isDir ? String(open) : nothing}
         aria-selected=${this.openFile?.path === e.path ? 'true' : 'false'}
         title=${e.name}
-        style="padding-inline-start: ${8 + depth * 12}px"
+        style="--depth: ${depth}"
         @click=${() => (e.isDir ? this.toggle(e) : this.open(e))}
       >
         <span class="twisty">${e.isDir ? renderIcon(open ? 'caretDown' : 'caretRight') : nothing}</span>
@@ -572,7 +576,7 @@ export class FilesPage extends LitElement {
         <span class="viewer-path" title=${f.path}>
           ${this.isMobile ? f.name : f.path.slice(1).split('/').join(' › ')}
         </span>
-        <span class="muted size">${formatSize(f.size)}</span>
+        <span class="muted size">${formatSize(f.size, this.i18nStore)}</span>
         <a class="download" href=${contentUrl(f.path, true)} download=${f.name} title=${this.t('files.download', 'Download')}>
           ${renderIcon('downloadSimple')}<span class="download-label">${this.t('files.download', 'Download')}</span>
         </a>
@@ -602,7 +606,10 @@ export class FilesPage extends LitElement {
               title=${`${this.t('files.upload', 'Upload files')} (${this.dirLabel(this.targetDir())})`}
               @click=${(e: Event) => { e.stopPropagation(); this.pickFiles(); }}></alps-icon-btn>
           </div>
-          ${this.renderChildren('/', 0)}
+          ${this.notConfigured ? html`<div class="not-configured">
+            <p>${this.t('files.notConfigured', 'No folder is set up yet.')}</p>
+            <a href="#/settings/files">${this.t('files.setUp', 'Set up Files')}</a>
+          </div>` : this.renderChildren('/', 0)}
           <div class="tree-spacer"></div>
         </nav>
         <input class="picker" type="file" multiple hidden @change=${this.onPicked} />
@@ -615,7 +622,7 @@ export class FilesPage extends LitElement {
         `}
         <main class="viewer">${this.renderViewer()}</main>
       </div>
-      ${this.status ? html`<div class="status ${this.status.error ? 'error' : ''}" role="status">
+      ${this.status ? html`<div class="files-toast ${this.status.error ? 'error' : ''}" role="status">
         <span>${this.status.text}</span>
         ${this.uploading ? nothing : html`<alps-icon-btn icon="x" title=${this.t('files.dismiss', 'Dismiss')} @click=${() => (this.status = null)}></alps-icon-btn>`}
       </div>` : nothing}
@@ -636,7 +643,7 @@ export class FilesPage extends LitElement {
     `;
   }
 
-  static styles = css`
+  static styles = [motionStyles, css`
     :host {
       display: flex;
       flex-direction: column;
@@ -674,13 +681,14 @@ export class FilesPage extends LitElement {
       min-height: 30px;
     }
     .heading-label { flex: 1; }
-    .tree-heading alps-icon-btn { --icon-btn-size: 26px; }
     .upload-btn { transform: rotate(180deg); }
     .tree-spacer { min-height: 48px; }
+    .not-configured { padding: 12px; color: var(--text-secondary); }
+    .not-configured a { color: var(--accent-color, #005a9e); }
     .row.drop, .tree-heading.drop {
       background: color-mix(in srgb, var(--accent-color, #005a9e) 22%, transparent);
     }
-    .status {
+    .files-toast {
       position: fixed;
       inset-block-end: 16px;
       inset-inline-start: 16px;
@@ -697,8 +705,9 @@ export class FilesPage extends LitElement {
       font-size: 13px;
       z-index: 50;
     }
-    .status.error { border-color: var(--warning, #b45309); }
+    .files-toast.error { border-color: var(--warning, #b45309); }
     .row {
+      padding-inline-start: calc(8px + var(--depth, 0) * 12px);
       display: flex;
       align-items: center;
       gap: 4px;
@@ -741,6 +750,7 @@ export class FilesPage extends LitElement {
       text-overflow: ellipsis;
     }
     .tree:focus { outline: none; }
+    .tree:focus-visible { outline: 2px solid var(--accent-color, #005a9e); outline-offset: -2px; }
     .tree:focus-visible .row.focused {
       outline-color: var(--accent-color, #005a9e);
     }
@@ -771,6 +781,7 @@ export class FilesPage extends LitElement {
       background: var(--accent-color, #005a9e);
     }
     .divider:focus { outline: none; }
+    .divider:focus-visible { outline: 2px solid var(--accent-color, #005a9e); }
     .layout.dragging { cursor: col-resize; user-select: none; }
     .layout.dragging iframe { pointer-events: none; }
     /* A phone: the tree, or the open file, never both. */
@@ -848,5 +859,5 @@ export class FilesPage extends LitElement {
       border: 1px solid var(--border-color, #e5e7eb);
       border-radius: var(--btn-radius, 6px);
     }
-  `;
+  `];
 }

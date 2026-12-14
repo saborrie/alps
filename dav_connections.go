@@ -16,6 +16,7 @@ import (
 
 	"github.com/migadu/alps/internal/netguard"
 	"github.com/migadu/alps/provider"
+	webdav "github.com/migadu/go-webdav"
 	"github.com/migadu/go-webdav/caldav"
 	"github.com/migadu/go-webdav/carddav"
 )
@@ -146,7 +147,7 @@ func (s *Session) decryptDAVPassword(service, server, username, ciphertext strin
 }
 
 func davStoreKey(service string) (string, error) {
-	if service != provider.ServiceCalDAV && service != provider.ServiceCardDAV {
+	if service != provider.ServiceCalDAV && service != provider.ServiceCardDAV && service != provider.ServiceFiles {
 		return "", ErrDAVInvalidServer
 	}
 	return "dav.connection." + service, nil
@@ -492,8 +493,11 @@ type davAuthTransport struct {
 	username, password string
 	// personal confines requests to the origin of a server the user chose
 	// and bounds what is read from it.
-	personal  bool
-	transport http.RoundTripper
+	personal bool
+	// responseLimit bounds each response from a personal server; 0 means
+	// no bound.
+	responseLimit int64
+	transport     http.RoundTripper
 }
 
 // davPort is the port a URL connects to, with the scheme's default made
@@ -540,8 +544,8 @@ func (t *davAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	copy.SetBasicAuth(t.username, t.password)
 	response, err := t.transport.RoundTrip(copy)
-	if err == nil && t.personal {
-		response.Body = &davLimitedBody{ReadCloser: response.Body, remaining: davPersonalResponseLimit}
+	if err == nil && t.personal && t.responseLimit > 0 {
+		response.Body = &davLimitedBody{ReadCloser: response.Body, remaining: t.responseLimit}
 	}
 	return response, err
 }
@@ -572,6 +576,20 @@ func (b *davLimitedBody) Read(p []byte) (int, error) {
 // redirects, as a default that upgrades to HTTPS or hands /.well-known to
 // another host needs.
 func DAVHTTPClient(connection ResolvedDAVConnection) (*http.Client, error) {
+	return DAVHTTPClientWith(connection, DAVClientLimits{ResponseBytes: davPersonalResponseLimit, Timeout: davPersonalRequestTimeout})
+}
+
+// DAVClientLimits bound each request to a server the user chose. A zero
+// field means no bound: the caller's context must then end the request.
+type DAVClientLimits struct {
+	ResponseBytes int64
+	Timeout       time.Duration
+}
+
+// DAVHTTPClientWith is DAVHTTPClient with the caller's limits for a server
+// the user chose, for transfers larger or longer than calendar and contact
+// requests, such as files. The origin and public-address guards still apply.
+func DAVHTTPClientWith(connection ResolvedDAVConnection, limits DAVClientLimits) (*http.Client, error) {
 	u, err := normalDAVURL(connection.Server)
 	if err != nil {
 		return nil, err
@@ -585,7 +603,7 @@ func DAVHTTPClient(connection ResolvedDAVConnection) (*http.Client, error) {
 	}
 	personal := connection.personal || connection.restricted
 	client := &http.Client{
-		Transport: &davAuthTransport{server: u, username: connection.Username, password: connection.Password, personal: personal, transport: transport},
+		Transport: &davAuthTransport{server: u, username: connection.Username, password: connection.Password, personal: personal, responseLimit: limits.ResponseBytes, transport: transport},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("too many DAV redirects")
@@ -600,7 +618,7 @@ func DAVHTTPClient(connection ResolvedDAVConnection) (*http.Client, error) {
 		},
 	}
 	if personal {
-		client.Timeout = davPersonalRequestTimeout
+		client.Timeout = limits.Timeout
 	}
 	return client, nil
 }
@@ -649,6 +667,18 @@ func validateDAVConnection(ctx context.Context, service string, connection Resol
 		return ErrDAVInvalidServer
 	}
 	u, _ := normalDAVURL(connection.Server)
+	if service == provider.ServiceFiles {
+		// A files connection names a folder: it must answer PROPFIND as one.
+		client, err := webdav.NewClient(httpClient, u.String())
+		if err != nil {
+			return ErrDAVValidationFailed
+		}
+		fi, err := client.Stat(ctx, u.Path)
+		if err != nil || !fi.IsDir {
+			return davValidationError(err)
+		}
+		return nil
+	}
 	if service == provider.ServiceCalDAV {
 		client, err := caldav.NewClient(httpClient, u.String())
 		if err != nil {
