@@ -230,7 +230,13 @@ func handleContent(c *alps.Context, cfg *config) error {
 	h := c.Response.Header()
 	h.Set("Content-Disposition", mime.FormatMediaType(disp, map[string]string{"filename": base}))
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'")
+	// Browsers refuse to run their PDF viewer in a sandboxed document, so a
+	// PDF gets the restrictive policy without the sandbox directive.
+	csp := "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'"
+	if ct != "application/pdf" {
+		csp = "sandbox; " + csp
+	}
+	h.Set("Content-Security-Policy", csp)
 	h.Set("Cache-Control", "private, no-store")
 	if fi.Size > 0 {
 		h.Set("Content-Length", strconv.FormatInt(fi.Size, 10))
