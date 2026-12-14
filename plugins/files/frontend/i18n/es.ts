@@ -37,6 +37,23 @@ export default {
         attachFromFiles: 'Attach from Files',
         attach: 'Attach',
         fetching: 'Fetching…',
-        attachFailed: 'Could not fetch a file from the folder'
+        attachFailed: 'Could not fetch a file from the folder',
+        actions: 'More actions',
+        rename: 'Rename',
+        newName: 'New name',
+        move: 'Move',
+        moveTo: 'Move to…',
+        moveHere: 'Move here',
+        delete: 'Delete',
+        deleteFolderMessage: 'The folder and everything in it will be deleted for everyone who uses this folder.',
+        deleteFileMessage: 'The file will be deleted for everyone who uses this folder.',
+        deleted: 'Deleted',
+        deleteFailed: 'Could not delete it',
+        renamed: 'Renamed to',
+        movedTo: 'Moved to',
+        moveFailed: 'Could not move it',
+        nameTaken: 'Something with that name is already there',
+        tooBig: 'Too big to preview',
+        previewFailed: 'Could not show this file'
     }
 };

@@ -49,6 +49,8 @@ func init() {
 		p.GET("/files/content", handleContent)
 		p.POST("/files/upload", handleUpload)
 		p.POST("/files/folder", handleNewFolder)
+		p.POST("/files/move", handleMove)
+		p.POST("/files/delete", handleDelete)
 		return p.Loader()(s)
 	})
 }
@@ -382,4 +384,95 @@ func handleNewFolder(c *alps.Context) error {
 		return davError(err)
 	}
 	return c.JSON(http.StatusOK, entry{Name: req.Name, Path: target, IsDir: true, ModTime: time.Now().UTC()})
+}
+
+// handleMove renames or moves {"path": what, "toDir": into, "name": as}: a
+// rename keeps toDir, a move keeps name. It never replaces what is there.
+func handleMove(c *alps.Context) error {
+	var req struct {
+		Path  string `json:"path"`
+		ToDir string `json:"toDir"`
+		Name  string `json:"name"`
+	}
+	if err := c.BindJSON(&req); err != nil {
+		return c.RespondBindError(err)
+	}
+	from, err := cleanPath(req.Path)
+	if err != nil {
+		return err
+	}
+	toDir, err := cleanPath(req.ToDir)
+	if err != nil {
+		return err
+	}
+	if from == "/" {
+		return alps.NewHTTPError(http.StatusBadRequest, "the top folder cannot be moved")
+	}
+	if !validName(req.Name) {
+		return alps.NewHTTPError(http.StatusBadRequest, "invalid name")
+	}
+	to := path.Join(toDir, req.Name)
+	if to == from {
+		return c.JSON(http.StatusOK, map[string]string{"path": to})
+	}
+	// A folder cannot go inside itself.
+	if toDir == from || strings.HasPrefix(toDir, from+"/") {
+		return alps.NewHTTPError(http.StatusBadRequest, "a folder cannot be moved into itself")
+	}
+	dc, err := connect(c, listing)
+	if err != nil {
+		return err
+	}
+	ctx := c.Request.Context()
+	fi, err := dc.cl.Stat(ctx, dc.serverPath(from, false))
+	if err != nil {
+		return davError(err)
+	}
+	// A rename that only changes letter case is the same name to some servers;
+	// otherwise refuse a name already taken before the server is asked.
+	if !strings.EqualFold(to, from) {
+		if _, err := dc.cl.Stat(ctx, dc.serverPath(to, false)); err == nil {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "exists", "name": req.Name})
+		}
+	}
+	err = dc.cl.Move(ctx, dc.serverPath(from, fi.IsDir), dc.serverPath(to, fi.IsDir), &webdav.MoveOptions{NoOverwrite: true})
+	if err != nil {
+		var he *webdav.HTTPError
+		if errors.As(err, &he) && he.Code == http.StatusPreconditionFailed {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "exists", "name": req.Name})
+		}
+		return davError(err)
+	}
+	return c.JSON(http.StatusOK, map[string]string{"path": to})
+}
+
+// handleDelete removes {"path": what}, a folder with everything in it. Where
+// the server keeps a trash (Nextcloud does), it goes there.
+func handleDelete(c *alps.Context) error {
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := c.BindJSON(&req); err != nil {
+		return c.RespondBindError(err)
+	}
+	p, err := cleanPath(req.Path)
+	if err != nil {
+		return err
+	}
+	if p == "/" {
+		return alps.NewHTTPError(http.StatusBadRequest, "the top folder cannot be deleted")
+	}
+	dc, err := connect(c, listing)
+	if err != nil {
+		return err
+	}
+	ctx := c.Request.Context()
+	fi, err := dc.cl.Stat(ctx, dc.serverPath(p, false))
+	if err != nil {
+		return davError(err)
+	}
+	if err := dc.cl.RemoveAll(ctx, dc.serverPath(p, fi.IsDir)); err != nil {
+		return davError(err)
+	}
+	return c.NoContent(http.StatusNoContent)
 }

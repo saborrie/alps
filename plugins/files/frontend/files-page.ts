@@ -13,6 +13,9 @@ import '../../../frontend/src/components/app-header';
 import '../../../frontend/src/components/alps-icon-btn';
 import '../../../frontend/src/components/ui-prompt';
 import '../../../frontend/src/components/ui-confirm';
+import '../../../frontend/src/components/ui-modal';
+import '../../../frontend/src/components/alps-button';
+import { PREVIEW_SANDBOX, docxDocument, markdownDocument, type PreviewTheme } from './file-preview';
 
 /** One row of a folder listing, as GET /files/list answers it. */
 interface Entry {
@@ -33,7 +36,19 @@ const contentUrl = (path: string, download = false) =>
 const ext = (name: string) => name.slice(name.lastIndexOf('.') + 1).toLowerCase();
 
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
-const FRAME = new Set(['pdf', 'txt', 'log', 'csv', 'md', 'markdown']);
+const MARKDOWN = new Set(['md', 'markdown']);
+const TEXT = new Set(['txt', 'log', 'csv', 'tsv', 'json', 'xml', 'yml', 'yaml', 'ini', 'conf', 'toml', 'html', 'htm', 'css', 'js', 'ts', 'py', 'sh', 'eml', 'vcf', 'ics']);
+const DOCX = new Set(['docx']);
+/** Bigger than this, a text or Word file is offered as a download instead. */
+const PREVIEW_MAX = { text: 4 << 20, docx: 30 << 20 };
+
+/** Where a drag of the tree's own rows carries the dragged path. */
+const ROW_DRAG = 'application/x-alps-files-path';
+
+/** Whether path is at or below dir. */
+const within = (path: string, dir: string) => path === dir || path.startsWith(dir + '/');
+/** path with its leading `from` swapped for `to`, for what a move took along. */
+const moved = (path: string, from: string, to: string) => (within(path, from) ? to + path.slice(from.length) : path);
 const MEDIA = new Set(['mp3', 'ogg', 'mp4', 'webm']);
 
 /** The sprite icon for a file, by its extension. */
@@ -48,6 +63,7 @@ function fileIcon(name: string): string {
   if (['mp3', 'ogg', 'wav', 'm4a'].includes(e)) return 'fileAudio';
   if (['mp4', 'webm', 'mov', 'avi'].includes(e)) return 'fileVideo';
   if (['txt', 'md', 'markdown', 'log'].includes(e)) return 'fileText';
+  if (TEXT.has(e)) return 'fileCode';
   return 'file';
 }
 
@@ -124,6 +140,25 @@ export class FilesPage extends LitElement {
   /** The folder a drag is over, lit as the drop's target. */
   @state() private dropTarget: string | null = null;
   @state() private uploading = false;
+  /** The row menu: for which entry, and where (fixed, in px). */
+  @state() private menu: { entry: Entry; x: number; y: number } | null = null;
+  @state() private renameOf: Entry | null = null;
+  @state() private renameError = '';
+  /** Move to…: what moves, and the folder picked for it. */
+  @state() private moveOf: Entry | null = null;
+  @state() private moveTo = '/';
+  @state() private moveOpen = new Set<string>(['/']);
+  @state() private moveError = '';
+  @state() private deleteOf: Entry | null = null;
+  @state() private busy = false;
+  /** A row of the tree being dragged, to drop on a folder. */
+  @state() private draggingPath: string | null = null;
+  /** The open file's preview, when one is built here rather than by the browser. */
+  @state() private preview:
+    | { path: string; kind: 'text' | 'markdown' | 'docx'; state: 'loading' | 'error' | 'big' }
+    | { path: string; kind: 'text'; state: 'ready'; text: string }
+    | { path: string; kind: 'markdown' | 'docx'; state: 'ready'; srcdoc: string }
+    | null = null;
   /** The user has no folder: neither a default nor one of their own. */
   @state() private notConfigured = false;
 
@@ -140,6 +175,7 @@ export class FilesPage extends LitElement {
     super.connectedCallback();
     window.addEventListener('hashchange', this.onHashChange);
     window.addEventListener('resize', this.onResize);
+    window.addEventListener('pointerdown', this.onOutsidePointer, true);
     this.restoreFor(this.username);
     if (!this.listings.has('/')) void this.load('/');
     void this.onHashChange();
@@ -149,7 +185,15 @@ export class FilesPage extends LitElement {
     super.disconnectedCallback();
     window.removeEventListener('hashchange', this.onHashChange);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('pointerdown', this.onOutsidePointer, true);
   }
+
+  private onOutsidePointer = (ev: PointerEvent) => {
+    if (!this.menu) return;
+    const menu = this.renderRoot.querySelector('.menu');
+    if (menu && ev.composedPath().includes(menu)) return;
+    this.menu = null;
+  };
 
   private restoreFor(user: string) {
     if (!user || user === this.restoredFor) return;
@@ -244,6 +288,7 @@ export class FilesPage extends LitElement {
     const entry = l?.state === 'ready' ? l.entries.find((e) => e.path === path && !e.isDir) : undefined;
     if (pathFromHash(window.location.hash) !== path) return; // moved on meanwhile
     this.openFile = entry ?? null;
+    if (entry) void this.loadPreview(entry);
     if (entry) {
       this.focused = entry.path;
       await this.updateComplete;
@@ -255,6 +300,7 @@ export class FilesPage extends LitElement {
     this.focused = file.path;
     if (this.openFile?.path === file.path) return;
     this.openFile = file;
+    void this.loadPreview(file);
     // Desktop swaps the file in place; a phone moves to it, so Back returns.
     if (this.isMobile || !this.pushedFile) {
       window.location.hash = hashFor(file.path);
@@ -331,6 +377,19 @@ export class FilesPage extends LitElement {
         if (!cur) break;
         if (cur.entry.isDir && this.expanded.has(cur.entry.path)) this.toggle(cur.entry, false);
         else if (cur.parent !== '/') this.focused = cur.parent;
+        break;
+      case 'F2':
+        if (cur) this.askRename(cur.entry);
+        break;
+      case 'Delete':
+        if (cur) this.deleteOf = cur.entry;
+        break;
+      case 'ContextMenu':
+        if (cur) this.openMenuAtRow(cur.entry);
+        break;
+      case 'F10':
+        if (!ev.shiftKey || !cur) return;
+        this.openMenuAtRow(cur.entry);
         break;
       case 'Enter':
       case ' ':
@@ -442,18 +501,26 @@ export class FilesPage extends LitElement {
 
   // Dropping files: a folder row takes them, a file row gives them to its folder,
   // the space below the rows gives them to the team folder.
+  // A row of the tree dragged onto a folder moves there.
   private dropDirFor(ev: DragEvent): string | null {
-    if (!ev.dataTransfer || !Array.from(ev.dataTransfer.types).includes('Files')) return null;
+    const types = Array.from(ev.dataTransfer?.types ?? []);
+    const row = types.includes(ROW_DRAG) && this.draggingPath;
+    if (!row && !types.includes('Files')) return null;
     const rowEl = (ev.composedPath() as HTMLElement[]).find((el) => el instanceof HTMLElement && el.dataset?.path !== undefined);
-    if (!rowEl) return '/';
-    return rowEl.dataset.dir === 'true' ? rowEl.dataset.path! : parentOf(rowEl.dataset.path!);
+    const dir = !rowEl ? '/' : rowEl.dataset.dir === 'true' ? rowEl.dataset.path! : parentOf(rowEl.dataset.path!);
+    // Not into itself, nor where it already is.
+    if (row && (within(dir, this.draggingPath!) || parentOf(this.draggingPath!) === dir)) return null;
+    return dir;
   }
 
   private onDragOver(ev: DragEvent) {
     const dir = this.dropDirFor(ev);
-    if (dir === null) return;
+    if (dir === null) {
+      if (this.dropTarget !== null) this.dropTarget = null;
+      return;
+    }
     ev.preventDefault();
-    ev.dataTransfer!.dropEffect = 'copy';
+    ev.dataTransfer!.dropEffect = this.draggingPath ? 'move' : 'copy';
     if (this.dropTarget !== dir) this.dropTarget = dir;
   }
 
@@ -462,8 +529,231 @@ export class FilesPage extends LitElement {
     this.dropTarget = null;
     if (dir === null) return;
     ev.preventDefault();
+    if (this.draggingPath) {
+      const entry = this.entryAt(this.draggingPath);
+      this.draggingPath = null;
+      if (entry) void this.move(entry, dir, entry.name);
+      return;
+    }
     const files = Array.from(ev.dataTransfer!.files);
     if (files.length) void this.upload(dir, files);
+  }
+
+  private onRowDragStart(ev: DragEvent, e: Entry) {
+    if (!ev.dataTransfer) return;
+    ev.dataTransfer.setData(ROW_DRAG, e.path);
+    ev.dataTransfer.effectAllowed = 'move';
+    this.draggingPath = e.path;
+    this.menu = null;
+  }
+
+  // ---- rename, move and delete ----
+
+  /** The entry at path, from the listing of its folder. */
+  private entryAt(path: string): Entry | undefined {
+    const l = this.listings.get(parentOf(path));
+    return l?.state === 'ready' ? l.entries.find((e) => e.path === path) : undefined;
+  }
+
+  private openMenuAtRow(e: Entry) {
+    const row = this.renderRoot.querySelector<HTMLElement>(`.row[data-path="${CSS.escape(e.path)}"]`);
+    const r = row?.getBoundingClientRect();
+    this.openMenu(e, r ? r.left + 24 : 40, r ? r.bottom : 80);
+  }
+
+  private openMenu(e: Entry, x: number, y: number) {
+    this.focused = e.path;
+    // Kept on screen: the menu is about 180 by 120.
+    this.menu = { entry: e, x: Math.min(x, window.innerWidth - 190), y: Math.min(y, window.innerHeight - 130) };
+    void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLElement>('.menu button')?.focus());
+  }
+
+  private closeMenu() {
+    this.menu = null;
+    this.renderRoot.querySelector<HTMLElement>('.tree')?.focus();
+  }
+
+  private onMenuKey(ev: KeyboardEvent) {
+    const items = Array.from(this.renderRoot.querySelectorAll<HTMLElement>('.menu button'));
+    const i = items.indexOf(this.shadowRoot?.activeElement as HTMLElement);
+    if (ev.key === 'Escape') this.closeMenu();
+    else if (ev.key === 'ArrowDown') items[(i + 1) % items.length]?.focus();
+    else if (ev.key === 'ArrowUp') items[(i - 1 + items.length) % items.length]?.focus();
+    else if (ev.key === 'Tab') this.menu = null;
+    else return;
+    if (ev.key !== 'Tab') ev.preventDefault();
+  }
+
+  private askRename(e: Entry) {
+    this.menu = null;
+    this.renameError = '';
+    this.renameOf = e;
+  }
+
+  private askMove(e: Entry) {
+    this.menu = null;
+    this.moveError = '';
+    this.moveTo = parentOf(e.path);
+    // The picker opens where the entry is.
+    const open = new Set<string>(['/']);
+    for (let d = parentOf(e.path); d !== '/'; d = parentOf(d)) open.add(d);
+    this.moveOpen = open;
+    this.moveOf = e;
+    // Others share the folder: what the picker shows is read fresh.
+    for (const d of open) void this.load(d);
+  }
+
+  private askDelete(e: Entry) {
+    this.menu = null;
+    this.deleteOf = e;
+  }
+
+  /** Renames (same folder, new name) or moves (new folder, same name). */
+  private async move(e: Entry, toDir: string, name: string): Promise<boolean> {
+    const to = (toDir === '/' ? '' : toDir) + '/' + name;
+    if (to === e.path) return true;
+    this.busy = true;
+    try {
+      const r = await fetchWithTimeout('/files/move', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: e.path, toDir, name }),
+      }).catch(() => null);
+      if (!r || !r.ok) {
+        const msg = r?.status === 409
+          ? this.t('files.nameTaken', 'Something with that name is already there')
+          : r?.status === 400
+            ? this.t('files.badName', 'That name cannot be used')
+            : this.t('files.moveFailed', 'Could not move it');
+        if (this.renameOf) this.renameError = msg;
+        else if (this.moveOf) this.moveError = msg;
+        else this.status = { text: `${e.name}: ${msg}`, error: true };
+        return false;
+      }
+      this.relocate(e, to);
+      const from = parentOf(e.path);
+      await this.load(from);
+      if (toDir !== from) await this.refresh(toDir);
+      this.focused = to;
+      this.status = {
+        text: toDir === from
+          ? `${this.t('files.renamed', 'Renamed to')} ${name}`
+          : `${this.t('files.movedTo', 'Moved to')} ${this.dirLabel(toDir)}: ${name}`,
+      };
+      return true;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** Points what the page remembers about a moved entry, and all in it, at its new path. */
+  private relocate(e: Entry, to: string) {
+    const from = e.path;
+    const listings = new Map(this.listings);
+    for (const key of [...listings.keys()]) if (within(key, from)) listings.delete(key);
+    this.listings = listings;
+    if (e.isDir) {
+      this.expanded = new Set([...this.expanded].map((p) => moved(p, from, to)));
+      this.saveExpanded();
+      for (const p of this.expanded) if (within(p, to)) void this.load(p);
+    }
+    const f = this.openFile;
+    if (f && within(f.path, from)) {
+      const path = moved(f.path, from, to);
+      this.openFile = { ...f, path, name: path.slice(path.lastIndexOf('/') + 1) };
+      if (this.preview && within(this.preview.path, from)) this.preview = { ...this.preview, path };
+      history.replaceState(history.state, '', hashFor(path));
+    }
+  }
+
+  private async deleteEntry(e: Entry) {
+    this.busy = true;
+    try {
+      const r = await fetchWithTimeout('/files/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: e.path }),
+      }).catch(() => null);
+      this.deleteOf = null;
+      if (!r || !r.ok) {
+        this.status = { text: `${e.name}: ${this.t('files.deleteFailed', 'Could not delete it')}`, error: true };
+        return;
+      }
+      const listings = new Map(this.listings);
+      for (const key of [...listings.keys()]) if (within(key, e.path)) listings.delete(key);
+      this.listings = listings;
+      this.expanded = new Set([...this.expanded].filter((p) => !within(p, e.path)));
+      this.saveExpanded();
+      if (this.openFile && within(this.openFile.path, e.path)) {
+        this.openFile = null;
+        this.preview = null;
+        history.replaceState(history.state, '', '#/files');
+        this.pushedFile = false;
+      }
+      await this.load(parentOf(e.path));
+      this.focused = parentOf(e.path) === '/' ? '' : parentOf(e.path);
+      this.status = { text: `${this.t('files.deleted', 'Deleted')} ${e.name}` };
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  // ---- previews built here ----
+
+  private previewTheme(): PreviewTheme {
+    const cs = getComputedStyle(this);
+    const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+    const bg = v('--bg-primary', '#ffffff');
+    // Dark when the background is: its luminance from the computed colour.
+    const probe = document.createElement('span');
+    probe.style.color = bg;
+    this.renderRoot.appendChild(probe);
+    const rgb = getComputedStyle(probe).color.match(/\d+(\.\d+)?/g)?.map(Number) ?? [255, 255, 255];
+    probe.remove();
+    const dark = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255 < 0.5;
+    return {
+      bg,
+      fg: v('--text-primary', dark ? '#e5e7eb' : '#111827'),
+      muted: v('--text-secondary', dark ? '#9ca3af' : '#4b5563'),
+      border: v('--border-color', dark ? '#374151' : '#e5e7eb'),
+      accent: v('--accent-color', dark ? '#7ab8ff' : '#005a9e'),
+      dark,
+    };
+  }
+
+  private async loadPreview(f: Entry) {
+    const e = ext(f.name);
+    const kind = MARKDOWN.has(e) ? 'markdown' : TEXT.has(e) ? 'text' : DOCX.has(e) ? 'docx' : null;
+    if (!kind) {
+      this.preview = null;
+      return;
+    }
+    if (f.size > (kind === 'docx' ? PREVIEW_MAX.docx : PREVIEW_MAX.text)) {
+      this.preview = { path: f.path, kind, state: 'big' };
+      return;
+    }
+    this.preview = { path: f.path, kind, state: 'loading' };
+    const still = () => this.preview?.path === f.path;
+    try {
+      const r = await fetchWithTimeout(contentUrl(f.path, true), {}, 120 * 1000);
+      if (!r.ok) throw new Error(String(r.status));
+      if (kind === 'docx') {
+        const blob = await r.blob();
+        const srcdoc = await docxDocument(blob, this.previewTheme());
+        if (still()) this.preview = { path: f.path, kind, state: 'ready', srcdoc };
+      } else {
+        const text = await r.text();
+        if (kind === 'markdown') {
+          const srcdoc = await markdownDocument(text, this.previewTheme());
+          if (still()) this.preview = { path: f.path, kind, state: 'ready', srcdoc };
+        } else if (still()) {
+          this.preview = { path: f.path, kind, state: 'ready', text };
+        }
+      }
+    } catch (err) {
+      console.error('files: preview failed', err);
+      if (still()) this.preview = { path: f.path, kind, state: 'error' };
+    }
   }
 
   // ---- the divider ----
@@ -531,11 +821,21 @@ export class FilesPage extends LitElement {
         aria-selected=${this.openFile?.path === e.path ? 'true' : 'false'}
         title=${e.name}
         style="--depth: ${depth}"
+        draggable=${this.isMobile ? 'false' : 'true'}
+        @dragstart=${(ev: DragEvent) => this.onRowDragStart(ev, e)}
+        @dragend=${() => { this.draggingPath = null; this.dropTarget = null; }}
+        @contextmenu=${(ev: MouseEvent) => { ev.preventDefault(); this.openMenu(e, ev.clientX, ev.clientY); }}
         @click=${() => (e.isDir ? this.toggle(e) : this.open(e))}
       >
         <span class="twisty">${e.isDir ? renderIcon(open ? 'caretDown' : 'caretRight') : nothing}</span>
         <span class="icon">${renderIcon(e.isDir ? (open ? 'folderOpen' : 'folder') : fileIcon(e.name))}</span>
         <span class="name">${e.name}</span>
+        <button class="more" tabindex="-1" title=${this.t('files.actions', 'More actions')} aria-label=${this.t('files.actions', 'More actions')}
+          @click=${(ev: MouseEvent) => {
+            ev.stopPropagation();
+            const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+            this.openMenu(e, r.left, r.bottom);
+          }}>${renderIcon('dotsThreeVertical')}</button>
       </div>
       ${open ? this.renderChildren(e.path, depth + 1) : nothing}
     `;
@@ -550,11 +850,11 @@ export class FilesPage extends LitElement {
     let body: TemplateResult;
     if (IMAGE.has(e)) {
       body = html`<div class="image-wrap"><img src=${contentUrl(f.path)} alt=${f.name} /></div>`;
-    } else if (FRAME.has(e)) {
-      // A sandboxed frame cannot show a PDF; text keeps the sandbox.
-      body = e === 'pdf'
-        ? html`<iframe src=${contentUrl(f.path)} title=${f.name}></iframe>`
-        : html`<iframe src=${contentUrl(f.path)} title=${f.name} sandbox="allow-downloads"></iframe>`;
+    } else if (e === 'pdf') {
+      // A sandboxed frame cannot show a PDF; the file is served with a CSP instead.
+      body = html`<iframe src=${contentUrl(f.path)} title=${f.name}></iframe>`;
+    } else if (this.preview?.path === f.path) {
+      body = this.renderPreview(f);
     } else if (MEDIA.has(e)) {
       body = e === 'mp3' || e === 'ogg'
         ? html`<div class="image-wrap"><audio controls src=${contentUrl(f.path)}></audio></div>`
@@ -582,6 +882,104 @@ export class FilesPage extends LitElement {
         </a>
       </div>
       ${body}
+    `;
+  }
+
+  private renderPreview(f: Entry): TemplateResult {
+    const p = this.preview!;
+    if (p.state === 'loading') return html`<div class="placeholder">${this.t('files.loading', 'Loading…')}</div>`;
+    if (p.state === 'error' || p.state === 'big') {
+      return html`<div class="placeholder">
+        <span class="big-icon">${renderIcon(fileIcon(f.name))}</span>
+        <div>${p.state === 'big' ? this.t('files.tooBig', 'Too big to preview') : this.t('files.previewFailed', 'Could not show this file')}</div>
+        <a class="download big" href=${contentUrl(f.path, true)} download=${f.name}>
+          ${renderIcon('downloadSimple')}<span>${this.t('files.download', 'Download')}</span>
+        </a>
+      </div>`;
+    }
+    if (p.kind === 'text' && 'text' in p) return html`<pre class="text-view">${p.text}</pre>`;
+    return html`<iframe class="doc-view" title=${f.name} sandbox=${PREVIEW_SANDBOX} .srcdoc=${'srcdoc' in p ? p.srcdoc : ''}></iframe>`;
+  }
+
+  private renderMenu(): TemplateResult | typeof nothing {
+    const m = this.menu;
+    if (!m) return nothing;
+    return html`<div class="menu ${this.isMobile ? 'touch' : ''}" role="menu" style="--x: ${m.x}px; --y: ${m.y}px" @keydown=${this.onMenuKey}>
+      <button role="menuitem" @click=${() => this.askRename(m.entry)}>
+        ${renderIcon('pen')}<span>${this.t('files.rename', 'Rename')}</span><kbd>F2</kbd></button>
+      <button role="menuitem" @click=${() => this.askMove(m.entry)}>
+        ${renderIcon('folder')}<span>${this.t('files.moveTo', 'Move to…')}</span></button>
+      <button role="menuitem" class="danger" @click=${() => this.askDelete(m.entry)}>
+        ${renderIcon('trash')}<span>${this.t('files.delete', 'Delete')}</span><kbd>Del</kbd></button>
+    </div>`;
+  }
+
+  private renderMoveFolders(path: string, depth: number): TemplateResult | typeof nothing {
+    const l = this.listings.get(path);
+    if (!l || l.state === 'loading') return html`<div class="row muted" style="--depth: ${depth}">${this.t('files.loading', 'Loading…')}</div>`;
+    if (l.state === 'error') return html`<div class="row error" style="--depth: ${depth}">${this.t('files.loadFailed', 'Could not load this folder')}</div>`;
+    const src = this.moveOf!;
+    return html`${l.entries.filter((d) => d.isDir).map((d) => {
+      const open = this.moveOpen.has(d.path);
+      const barred = within(d.path, src.path);
+      return html`
+        <div class="row ${this.moveTo === d.path ? 'active' : ''} ${barred ? 'muted' : ''}" style="--depth: ${depth}" role="treeitem"
+             aria-selected=${String(this.moveTo === d.path)} aria-disabled=${String(barred)}
+             @click=${() => { if (!barred) this.moveTo = d.path; }}>
+          <span class="twisty" @click=${(ev: Event) => {
+            ev.stopPropagation();
+            const s = new Set(this.moveOpen);
+            if (open) s.delete(d.path);
+            else { s.add(d.path); void this.load(d.path); }
+            this.moveOpen = s;
+          }}>${barred ? nothing : renderIcon(open ? 'caretDown' : 'caretRight')}</span>
+          <span class="icon">${renderIcon(open ? 'folderOpen' : 'folder')}</span>
+          <span class="name">${d.name}</span>
+        </div>
+        ${open && !barred ? this.renderMoveFolders(d.path, depth + 1) : nothing}`;
+    })}`;
+  }
+
+  private renderDialogs(): TemplateResult {
+    const mv = this.moveOf;
+    return html`
+      ${this.renameOf ? html`<ui-prompt
+          heading=${`${this.t('files.rename', 'Rename')} · ${this.renameOf.name}`}
+          confirmText=${this.t('files.rename', 'Rename')}
+          .fields=${[{ id: 'name', label: this.t('files.newName', 'New name'), value: this.renameOf.name, autofocus: true }]}
+          .errors=${this.renameError ? { name: this.renameError } : {}}
+          @submit=${async (ev: CustomEvent) => {
+            const e = this.renameOf!;
+            if (await this.move(e, parentOf(e.path), String(ev.detail.name ?? '').trim())) this.renameOf = null;
+          }}
+          @cancel=${() => (this.renameOf = null)}></ui-prompt>` : nothing}
+      ${mv ? html`<ui-modal .heading=${`${this.t('files.move', 'Move')} “${mv.name}”`} width="480px" .dismissible=${!this.busy}
+            @cancel=${() => (this.moveOf = null)}>
+          <div class="move-tree" role="tree">
+            <div class="row ${this.moveTo === '/' ? 'active' : ''}" role="treeitem"
+                 aria-selected=${String(this.moveTo === '/')} @click=${() => (this.moveTo = '/')}>
+              <span class="twisty"></span><span class="icon">${renderIcon('folderOpen')}</span>
+              <span class="name">${this.t('files.teamFolder', 'Team folder')}</span>
+            </div>
+            ${this.renderMoveFolders('/', 1)}
+          </div>
+          ${this.moveError ? html`<p class="dialog-error">${this.moveError}</p>` : nothing}
+          <div slot="actions" class="dialog-actions">
+            <alps-button variant="text" ?disabled=${this.busy} @click=${() => (this.moveOf = null)}>${this.t('general.cancel', 'Cancel')}</alps-button>
+            <alps-button variant="normal" ?disabled=${this.busy || this.moveTo === parentOf(mv.path)}
+              @click=${async () => { if (await this.move(mv, this.moveTo, mv.name)) this.moveOf = null; }}>
+              ${this.t('files.moveHere', 'Move here')}</alps-button>
+          </div>
+        </ui-modal>` : nothing}
+      ${this.deleteOf ? html`<ui-confirm
+          heading=${`${this.t('files.delete', 'Delete')} ${this.deleteOf.name}?`}
+          message=${this.deleteOf.isDir
+            ? this.t('files.deleteFolderMessage', 'The folder and everything in it will be deleted for everyone who uses this folder.')
+            : this.t('files.deleteFileMessage', 'The file will be deleted for everyone who uses this folder.')}
+          confirmText=${this.t('files.delete', 'Delete')}
+          isDanger
+          @confirm=${() => void this.deleteEntry(this.deleteOf!)}
+          @cancel=${() => (this.deleteOf = null)}></ui-confirm>` : nothing}
     `;
   }
 
@@ -640,6 +1038,8 @@ export class FilesPage extends LitElement {
           isDanger
           @confirm=${() => { const a = this.replaceAsk!; void this.upload(a.dir, a.files, true); }}
           @cancel=${() => (this.replaceAsk = null)}></ui-confirm>` : nothing}
+      ${this.renderMenu()}
+      ${this.renderDialogs()}
     `;
   }
 
@@ -859,5 +1259,88 @@ export class FilesPage extends LitElement {
       border: 1px solid var(--border-color, #e5e7eb);
       border-radius: var(--btn-radius, 6px);
     }
+
+    /* The row's menu button: on the row under the pointer or focused; always on a phone. */
+    .more {
+      display: none;
+      margin-inline-start: auto;
+      flex-shrink: 0;
+      width: 22px;
+      height: 20px;
+      padding: 0;
+      border: 0;
+      border-radius: var(--radius-sm, 4px);
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      align-items: center;
+      justify-content: center;
+    }
+    .more svg { width: 14px; height: 14px; }
+    .more:hover { background: var(--hover-color, rgba(0, 0, 0, 0.08)); }
+    .row:hover .more, .row.focused .more, .layout.mobile .more { display: inline-flex; }
+    .layout.mobile .more { width: 36px; height: 32px; }
+    .layout.mobile .more svg { width: 18px; height: 18px; }
+
+    .menu {
+      position: fixed;
+      inset-inline-start: var(--x);
+      top: var(--y);
+      z-index: 50;
+      min-width: 180px;
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-primary, #fff);
+      border: 1px solid var(--border-color, #e5e7eb);
+      border-radius: var(--radius-md, 8px);
+      box-shadow: var(--raised-shadow, 0 6px 24px rgba(0, 0, 0, 0.16));
+      font-size: 13px;
+    }
+    .menu button {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 10px;
+      border: 0;
+      border-radius: var(--radius-sm, 4px);
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: start;
+      cursor: pointer;
+    }
+    .menu button span { flex: 1; }
+    .menu button svg { width: 16px; height: 16px; color: var(--text-secondary); }
+    .menu button:hover, .menu button:focus { background: var(--hover-color, rgba(0, 0, 0, 0.06)); outline: none; }
+    .menu button:focus-visible { outline: 2px solid var(--accent-color, #005a9e); outline-offset: -2px; }
+    .menu button.danger, .menu button.danger svg { color: var(--danger-color, #c62828); }
+    .menu kbd { font: 11px ui-monospace, monospace; color: var(--text-muted); }
+    .menu.touch kbd { display: none; }
+    .menu.touch button { padding: 11px 12px; }
+
+    .text-view {
+      flex: 1;
+      margin: 0;
+      padding: 16px 20px;
+      overflow: auto;
+      font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      tab-size: 4;
+    }
+
+    .move-tree {
+      height: min(50vh, 380px);
+      overflow: auto;
+      border: 1px solid var(--border-color, #e5e7eb);
+      border-radius: var(--radius-md, 6px);
+      padding-block: 4px;
+      font-size: 13px;
+      user-select: none;
+    }
+    .move-tree .row .twisty { cursor: pointer; }
+    .dialog-error { color: var(--danger-color, #c62828); margin: 8px 0 0; }
+    .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; }
   `];
 }

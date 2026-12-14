@@ -87,7 +87,10 @@ export default defineConfig({
     alias: {
       'lit': path.resolve(import.meta.dirname, './node_modules/lit'),
       '@lit': path.resolve(import.meta.dirname, './node_modules/@lit'),
-      'openpgp': path.resolve(import.meta.dirname, './node_modules/openpgp')
+      'openpgp': path.resolve(import.meta.dirname, './node_modules/openpgp'),
+      // The files plugin's previews: Markdown and Word documents.
+      'marked': path.resolve(import.meta.dirname, './node_modules/marked'),
+      'docx-preview': path.resolve(import.meta.dirname, './node_modules/docx-preview')
     }
   },
   server: {
@@ -112,6 +115,10 @@ export default defineConfig({
           if (dependency === -1) return;
           const [name] = normalized.slice(dependency + modules.length).split('/', 1);
           if (name === 'openpgp') return 'openpgp';
+          // The files plugin's previews, loaded when such a file is opened.
+          if (name === 'marked') return 'markdown';
+          if (['docx-preview', 'jszip', 'pako', 'lie', 'immediate', 'setimmediate', 'readable-stream', 'inherits',
+               'util-deprecate', 'process-nextick-args', 'core-util-is', 'safe-buffer', 'isarray', 'string_decoder'].includes(name)) return 'docx';
           if (name === 'temporal-polyfill' || name === 'temporal-utils') return 'calendar-temporal';
           if (name === '@tiptap' || name.startsWith('prosemirror-')) return 'editor';
           // The first paint needs some of vendor, but only the composer needs

@@ -1,0 +1,1 @@
+import{d as e}from"./lit-L0IAGrW1.js";import{DavConnectionSettings as t}from"./dav-connection-settings-Bn_FtipB.js";import{t as n}from"./alps-button-DsUVcR6v.js";var r=class extends t{constructor(...e){super(...e),this.service=`files`}};r=n([e(`alps-files-settings`)],r);export{r as FilesSettings};

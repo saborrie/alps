@@ -10,7 +10,9 @@
     "paths": {
       "lit": ["./node_modules/lit"],
       "lit/*": ["./node_modules/lit/*"],
-      "@lit/*": ["./node_modules/@lit/*"]
+      "@lit/*": ["./node_modules/@lit/*"],
+      "marked": ["./node_modules/marked"],
+      "docx-preview": ["./node_modules/docx-preview"]
     },
 
     /* Bundler mode */
