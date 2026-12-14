@@ -69,6 +69,17 @@ func (p *GoPlugin) PATCH(path string, handler HandlerFunc) {
 	p.AddRoute(http.MethodPatch, path, handler)
 }
 
+// AddPublicRoute registers a route that answers without a session: the
+// handler checks access itself, for example by a secret in the address. A
+// path ending in "/" covers everything below it.
+//
+// It is for clients that cannot sign in to alps, such as a desktop
+// application handed a link. The handler gets no ctx.Session.
+func (p *GoPlugin) AddPublicRoute(method, path string, handler HandlerFunc) {
+	p.routes = append(p.routes, goPluginRoute{method, path, handler})
+	addPublicPath(path)
+}
+
 // AddJob registers a background job to run periodically.
 func (p *GoPlugin) AddJob(name string, handler JobFunc) {
 	if p.jobs == nil {

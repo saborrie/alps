@@ -42,6 +42,13 @@ const DOCX = new Set(['docx']);
 /** Bigger than this, a text or Word file is offered as a download instead. */
 const PREVIEW_MAX = { text: 4 << 20, docx: 30 << 20 };
 
+/** The Office application that opens a file, by extension, as the server's officeApps. */
+const OFFICE: Record<string, 'Word' | 'Excel' | 'PowerPoint'> = {
+  doc: 'Word', docx: 'Word', docm: 'Word', dot: 'Word', dotx: 'Word', rtf: 'Word', odt: 'Word',
+  xls: 'Excel', xlsx: 'Excel', xlsm: 'Excel', xlt: 'Excel', xltx: 'Excel', ods: 'Excel',
+  ppt: 'PowerPoint', pptx: 'PowerPoint', pptm: 'PowerPoint', pps: 'PowerPoint', ppsx: 'PowerPoint', odp: 'PowerPoint',
+};
+
 /** Where a drag of the tree's own rows carries the dragged path. */
 const ROW_DRAG = 'application/x-alps-files-path';
 
@@ -1050,12 +1057,37 @@ export class FilesPage extends LitElement {
         </span>
         <span class="muted size">${formatSize(f.size, this.i18nStore)}</span>
         ${this.renderEditButtons(f)}
+        ${this.renderOfficeButton(f)}
         <a class="download" href=${contentUrl(f.path, true)} download=${f.name} title=${this.t('files.download', 'Download')}>
           ${renderIcon('downloadSimple')}<span class="download-label">${this.t('files.download', 'Download')}</span>
         </a>
       </div>
       ${body}
     `;
+  }
+
+  /** Hands the file to Word, Excel or PowerPoint through a link of its own (see office.go). */
+  private async openInOffice(f: Entry) {
+    const r = await fetchWithTimeout('/files/office', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: f.path }),
+    }).catch(() => null);
+    if (!r || !r.ok) {
+      this.status = { text: this.t('files.officeFailed', 'Could not open it in Office'), error: true };
+      return;
+    }
+    const { url, app } = await r.json();
+    window.location.href = `${app}:ofe|u|${window.location.origin}${url}`;
+    this.status = { text: this.t('files.officeOpening', 'Opening in Office… If nothing happens, Office may not be installed on this device.') };
+  }
+
+  private renderOfficeButton(f: Entry): TemplateResult | typeof nothing {
+    const app = OFFICE[ext(f.name)];
+    if (!app) return nothing;
+    const label = `${this.t('files.openIn', 'Open in')} ${app}`;
+    return html`<button class="bar-btn" @click=${() => void this.openInOffice(f)} title=${label}>
+      ${renderIcon('arrowBendUpRight')}<span class="download-label">${label}</span></button>`;
   }
 
   private renderEditButtons(f: Entry): TemplateResult | typeof nothing {

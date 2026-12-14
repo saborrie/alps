@@ -70,6 +70,9 @@ export default {
         savedCopy: 'Saved as',
         discardHeading: 'Discard your changes?',
         discardMessage: 'The changes to this file have not been saved.',
-        discard: 'Discard'
+        discard: 'Discard',
+        openIn: 'Open in',
+        officeFailed: 'Could not open it in Office',
+        officeOpening: 'Opening in Office… If nothing happens, Office may not be installed on this device.'
     }
 };

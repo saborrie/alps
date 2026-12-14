@@ -369,7 +369,39 @@ func (s *Server) Logger() Logger {
 	return s.logger
 }
 
+// publicPaths are the routes plugins registered with AddPublicRoute: a path
+// ending in "/" covers everything below it.
+var (
+	publicPathsMu sync.RWMutex
+	publicPaths   []string
+)
+
+func addPublicPath(path string) {
+	publicPathsMu.Lock()
+	defer publicPathsMu.Unlock()
+	for _, p := range publicPaths {
+		if p == path {
+			return
+		}
+	}
+	publicPaths = append(publicPaths, path)
+}
+
+func isPluginPublic(path string) bool {
+	publicPathsMu.RLock()
+	defer publicPathsMu.RUnlock()
+	for _, p := range publicPaths {
+		if path == p || (strings.HasSuffix(p, "/") && strings.HasPrefix(path, p)) {
+			return true
+		}
+	}
+	return false
+}
+
 func isPublic(method, path string) bool {
+	if isPluginPublic(path) {
+		return true
+	}
 	if strings.HasPrefix(path, "/plugins/") {
 		parts := strings.Split(path, "/")
 		if len(parts) >= 4 && parts[3] == "assets" {

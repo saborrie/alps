@@ -52,6 +52,11 @@ func init() {
 		p.POST("/files/move", handleMove)
 		p.POST("/files/delete", handleDelete)
 		p.POST("/files/save", handleSave)
+		p.POST("/files/office", handleOfficeLink)
+		// Office's WebDAV, by the code in the address rather than a session.
+		for _, m := range []string{"OPTIONS", "GET", "PUT", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "DELETE", "MKCOL", "MOVE", "COPY"} {
+			p.AddPublicRoute(m, davPrefix, handleOfficeDAV)
+		}
 		return p.Loader()(s)
 	})
 }
