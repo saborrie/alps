@@ -1241,6 +1241,14 @@ export class AlpsFloatingComposer extends LitElement {
     );
   }
 
+  /**
+   * Attaches files as the paperclip's picker does, with the same limits and
+   * progress: for plugins that bring files from elsewhere (the files plugin).
+   */
+  attachFiles(files: File[]) {
+    if (files.length) this._startUpload(files);
+  }
+
   private _startUpload(files: File[]) {
     uploadFiles(
       files,

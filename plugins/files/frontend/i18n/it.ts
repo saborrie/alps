@@ -33,6 +33,10 @@ export default {
         replaceHeading: 'Replace file?',
         replaceMessage: 'is already in this folder. Replace it with the one you are uploading?',
         replace: 'Replace',
-        dismiss: 'Dismiss'
+        dismiss: 'Dismiss',
+        attachFromFiles: 'Attach from Files',
+        attach: 'Attach',
+        fetching: 'Fetching…',
+        attachFailed: 'Could not fetch a file from the folder'
     }
 };
