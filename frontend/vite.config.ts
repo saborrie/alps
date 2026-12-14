@@ -90,7 +90,9 @@ export default defineConfig({
       'openpgp': path.resolve(import.meta.dirname, './node_modules/openpgp'),
       // The files plugin's previews: Markdown and Word documents.
       'marked': path.resolve(import.meta.dirname, './node_modules/marked'),
-      'docx-preview': path.resolve(import.meta.dirname, './node_modules/docx-preview')
+      'docx-preview': path.resolve(import.meta.dirname, './node_modules/docx-preview'),
+      '@codemirror': path.resolve(import.meta.dirname, './node_modules/@codemirror'),
+      '@lezer': path.resolve(import.meta.dirname, './node_modules/@lezer')
     }
   },
   server: {
@@ -117,6 +119,7 @@ export default defineConfig({
           if (name === 'openpgp') return 'openpgp';
           // The files plugin's previews, loaded when such a file is opened.
           if (name === 'marked') return 'markdown';
+          if (name === '@codemirror' || name === '@lezer' || ['style-mod', 'w3c-keyname', 'crelt', '@marijn'].includes(name)) return 'code-editor';
           if (['docx-preview', 'jszip', 'pako', 'lie', 'immediate', 'setimmediate', 'readable-stream', 'inherits',
                'util-deprecate', 'process-nextick-args', 'core-util-is', 'safe-buffer', 'isarray', 'string_decoder'].includes(name)) return 'docx';
           if (name === 'temporal-polyfill' || name === 'temporal-utils') return 'calendar-temporal';

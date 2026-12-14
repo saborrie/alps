@@ -54,6 +54,22 @@ export default {
         moveFailed: 'Could not move it',
         nameTaken: 'Something with that name is already there',
         tooBig: 'Too big to preview',
-        previewFailed: 'Could not show this file'
+        previewFailed: 'Could not show this file',
+        edit: 'Edit',
+        save: 'Save',
+        saving: 'Saving…',
+        savedShort: 'Saved',
+        saved: 'Saved',
+        doneEditing: 'Close',
+        showPreview: 'Show preview',
+        saveFailed: 'Could not save. Your changes are still here.',
+        conflictHeading: 'Someone else changed this file',
+        conflictMessage: 'It was saved by someone else after you opened it, so your changes have not been saved over theirs. Save yours as a copy beside it?',
+        saveCopy: 'Save as a copy',
+        yourCopy: 'your copy',
+        savedCopy: 'Saved as',
+        discardHeading: 'Discard your changes?',
+        discardMessage: 'The changes to this file have not been saved.',
+        discard: 'Discard'
     }
 };

@@ -156,9 +156,19 @@ export class FilesPage extends LitElement {
   /** The open file's preview, when one is built here rather than by the browser. */
   @state() private preview:
     | { path: string; kind: 'text' | 'markdown' | 'docx'; state: 'loading' | 'error' | 'big' }
-    | { path: string; kind: 'text'; state: 'ready'; text: string }
-    | { path: string; kind: 'markdown' | 'docx'; state: 'ready'; srcdoc: string }
+    | { path: string; kind: 'text' | 'markdown' | 'docx'; state: 'ready'; text?: string; srcdoc?: string; etag: string }
     | null = null;
+  /** The file being edited: the version it was opened at, and whether it has changed since. */
+  @state() private editing: {
+    path: string; kind: 'text' | 'markdown'; etag: string; original: string; dirty: boolean; saving: boolean;
+  } | null = null;
+  /** Markdown's preview beside the editor (on a phone, instead of it). */
+  @state() private editPreview = false;
+  @state() private editPreviewDoc = '';
+  /** A save refused because someone else saved first. */
+  @state() private conflictAsk = false;
+  /** Leaving the editor with changes not saved: what to do if they are dropped. */
+  @state() private discardAsk: (() => void) | null = null;
   /** The user has no folder: neither a default nor one of their own. */
   @state() private notConfigured = false;
 
@@ -176,6 +186,8 @@ export class FilesPage extends LitElement {
     window.addEventListener('hashchange', this.onHashChange);
     window.addEventListener('resize', this.onResize);
     window.addEventListener('pointerdown', this.onOutsidePointer, true);
+    window.addEventListener('beforeunload', this.onBeforeUnload);
+    window.addEventListener('keydown', this.onSaveKey);
     this.restoreFor(this.username);
     if (!this.listings.has('/')) void this.load('/');
     void this.onHashChange();
@@ -186,7 +198,20 @@ export class FilesPage extends LitElement {
     window.removeEventListener('hashchange', this.onHashChange);
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('pointerdown', this.onOutsidePointer, true);
+    window.removeEventListener('beforeunload', this.onBeforeUnload);
+    window.removeEventListener('keydown', this.onSaveKey);
   }
+
+  /** Ctrl+S / ⌘S saves wherever the focus is while a file is being edited. */
+  private onSaveKey = (ev: KeyboardEvent) => {
+    if (!this.editing || !(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.key.toLowerCase() !== 's') return;
+    ev.preventDefault();
+    void this.save();
+  };
+
+  private onBeforeUnload = (ev: BeforeUnloadEvent) => {
+    if (this.editing?.dirty) ev.preventDefault();
+  };
 
   private onOutsidePointer = (ev: PointerEvent) => {
     if (!this.menu) return;
@@ -266,6 +291,16 @@ export class FilesPage extends LitElement {
     if (isSettingsHash(hash)) return;
     const path = pathFromHash(hash);
     if (path === null) return; // another page's address
+    if (this.editing && this.editing.path !== path) {
+      if (this.editing.dirty) {
+        // Stay on the file being edited until the changes are dealt with.
+        const target = window.location.hash;
+        history.replaceState(history.state, '', hashFor(this.editing.path));
+        this.discardAsk = () => { window.location.hash = target; };
+        return;
+      }
+      this.editing = null;
+    }
     if (path === '/') {
       this.openFile = null;
       this.pushedFile = false;
@@ -299,6 +334,11 @@ export class FilesPage extends LitElement {
   private open(file: Entry) {
     this.focused = file.path;
     if (this.openFile?.path === file.path) return;
+    if (this.editing?.dirty) {
+      this.discardAsk = () => this.open(file);
+      return;
+    }
+    this.editing = null;
     this.openFile = file;
     void this.loadPreview(file);
     // Desktop swaps the file in place; a phone moves to it, so Back returns.
@@ -311,6 +351,11 @@ export class FilesPage extends LitElement {
   }
 
   private back() {
+    if (this.editing?.dirty) {
+      this.discardAsk = () => this.back();
+      return;
+    }
+    this.editing = null;
     if (this.pushedFile) {
       history.back();
     } else {
@@ -662,6 +707,7 @@ export class FilesPage extends LitElement {
       const path = moved(f.path, from, to);
       this.openFile = { ...f, path, name: path.slice(path.lastIndexOf('/') + 1) };
       if (this.preview && within(this.preview.path, from)) this.preview = { ...this.preview, path };
+      if (this.editing && within(this.editing.path, from)) this.editing = { ...this.editing, path };
       history.replaceState(history.state, '', hashFor(path));
     }
   }
@@ -687,6 +733,7 @@ export class FilesPage extends LitElement {
       if (this.openFile && within(this.openFile.path, e.path)) {
         this.openFile = null;
         this.preview = null;
+        this.editing = null;
         history.replaceState(history.state, '', '#/files');
         this.pushedFile = false;
       }
@@ -737,18 +784,15 @@ export class FilesPage extends LitElement {
     try {
       const r = await fetchWithTimeout(contentUrl(f.path, true), {}, 120 * 1000);
       if (!r.ok) throw new Error(String(r.status));
+      const etag = r.headers.get('X-Files-ETag') ?? '';
       if (kind === 'docx') {
         const blob = await r.blob();
         const srcdoc = await docxDocument(blob, this.previewTheme());
-        if (still()) this.preview = { path: f.path, kind, state: 'ready', srcdoc };
+        if (still()) this.preview = { path: f.path, kind, state: 'ready', srcdoc, etag };
       } else {
         const text = await r.text();
-        if (kind === 'markdown') {
-          const srcdoc = await markdownDocument(text, this.previewTheme());
-          if (still()) this.preview = { path: f.path, kind, state: 'ready', srcdoc };
-        } else if (still()) {
-          this.preview = { path: f.path, kind, state: 'ready', text };
-        }
+        const srcdoc = kind === 'markdown' ? await markdownDocument(text, this.previewTheme()) : undefined;
+        if (still()) this.preview = { path: f.path, kind, state: 'ready', text, srcdoc, etag };
       }
     } catch (err) {
       console.error('files: preview failed', err);
@@ -787,6 +831,132 @@ export class FilesPage extends LitElement {
     ev.preventDefault();
     this.treeWidth = Math.min(TREE_MAX, Math.max(TREE_MIN, this.treeWidth + step));
     if (this.username) writeStored(widthKey(this.username), this.treeWidth);
+  }
+
+  // ---- editing text ----
+
+  private editor(): (HTMLElement & { getValue(): string; reset(t: string): void; focus(): void }) | null {
+    return this.renderRoot.querySelector('files-text-editor');
+  }
+
+  private async startEdit() {
+    const p = this.preview;
+    if (!p || p.state !== 'ready' || p.kind === 'docx' || !this.openFile) return;
+    await import('./text-editor');
+    this.editing = { path: p.path, kind: p.kind, etag: p.etag, original: p.text ?? '', dirty: false, saving: false };
+    this.editPreview = false;
+    await this.updateComplete;
+    this.editor()?.focus();
+  }
+
+  private onEditorChange() {
+    const ed = this.editing;
+    if (!ed) return;
+    const dirty = this.editor()?.getValue() !== ed.original;
+    if (dirty !== ed.dirty) this.editing = { ...ed, dirty };
+    if (this.editPreview) this.schedulePreview();
+  }
+
+  private previewTimer: ReturnType<typeof setTimeout> | undefined;
+  private schedulePreview() {
+    clearTimeout(this.previewTimer);
+    this.previewTimer = setTimeout(() => void this.renderEditPreview(), 300);
+  }
+
+  private async renderEditPreview() {
+    const text = this.editor()?.getValue() ?? this.editing?.original ?? '';
+    this.editPreviewDoc = await markdownDocument(text, this.previewTheme());
+  }
+
+  private toggleEditPreview() {
+    this.editPreview = !this.editPreview;
+    if (this.editPreview) void this.renderEditPreview();
+  }
+
+  /** Leaves the editor, asking first when there are changes. */
+  private stopEdit() {
+    if (this.editing?.dirty) {
+      this.discardAsk = () => this.stopEdit();
+      return;
+    }
+    this.editing = null;
+  }
+
+  private async save() {
+    const ed = this.editing;
+    const text = this.editor()?.getValue();
+    if (!ed || ed.saving || text === undefined) return;
+    this.editing = { ...ed, saving: true };
+    try {
+      const r = await fetchWithTimeout(`/files/save?path=${encodeURIComponent(ed.path)}&etag=${encodeURIComponent(ed.etag)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: text,
+      }, 120 * 1000).catch(() => null);
+      if (r?.status === 409) {
+        this.conflictAsk = true;
+        return;
+      }
+      if (!r || !r.ok) {
+        this.status = { text: this.t('files.saveFailed', 'Could not save. Your changes are still here.'), error: true };
+        return;
+      }
+      const { etag, size } = await r.json();
+      await this.afterSave(ed.path, text, etag, size);
+      this.status = { text: `${this.t('files.saved', 'Saved')} ${this.openFile?.name ?? ''}` };
+    } finally {
+      if (this.editing) this.editing = { ...this.editing, saving: false };
+    }
+  }
+
+  /** The page's copy of a saved file: the editor's new starting point, its preview and its row. */
+  private async afterSave(path: string, text: string, etag: string, size: number) {
+    if (this.editing?.path === path) {
+      const now = this.editor()?.getValue();
+      this.editing = { ...this.editing, etag, original: text, dirty: now !== undefined && now !== text };
+    }
+    if (this.openFile?.path === path) this.openFile = { ...this.openFile, size };
+    const kind = this.preview?.kind;
+    if (this.preview?.path === path && (kind === 'markdown' || kind === 'text')) {
+      const srcdoc = kind === 'markdown' ? await markdownDocument(text, this.previewTheme()) : undefined;
+      this.preview = { path, kind, state: 'ready', text, srcdoc, etag };
+    }
+    void this.load(parentOf(path));
+  }
+
+  /** Someone saved first: keep their version, and save these changes beside it as a copy. */
+  private async saveCopy() {
+    this.conflictAsk = false;
+    const ed = this.editing;
+    const text = this.editor()?.getValue();
+    if (!ed || text === undefined) return;
+    const dir = parentOf(ed.path);
+    const name = ed.path.slice(ed.path.lastIndexOf('/') + 1);
+    const dot = name.lastIndexOf('.');
+    const [stem, extn] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+    const label = this.t('files.yourCopy', 'your copy');
+    for (let n = 1; n <= 20; n++) {
+      const copy = `${stem} (${label}${n > 1 ? ' ' + n : ''})${extn}`;
+      const path = (dir === '/' ? '' : dir) + '/' + copy;
+      const r = await fetchWithTimeout(`/files/save?path=${encodeURIComponent(path)}&create=1`, {
+        method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text,
+      }, 120 * 1000).catch(() => null);
+      if (r?.status === 409) continue;
+      if (!r || !r.ok) break;
+      const { etag, size } = await r.json();
+      // Go on editing the copy; the other version stays as they saved it.
+      this.editing = { ...ed, path, etag, original: text, dirty: false, saving: false };
+      await this.load(dir);
+      const entry = this.entryAt(path) ?? { name: copy, path, isDir: false, size, modTime: new Date().toISOString() };
+      this.openFile = entry;
+      this.preview = { path, kind: ed.kind, state: 'ready', text, etag,
+        srcdoc: ed.kind === 'markdown' ? await markdownDocument(text, this.previewTheme()) : undefined };
+      this.focused = path;
+      history.replaceState(history.state, '', hashFor(path));
+      this.status = { text: `${this.t('files.savedCopy', 'Saved as')} ${copy}` };
+      return;
+    }
+    this.status = { text: this.t('files.saveFailed', 'Could not save. Your changes are still here.'), error: true };
   }
 
   // ---- rendering ----
@@ -853,6 +1023,8 @@ export class FilesPage extends LitElement {
     } else if (e === 'pdf') {
       // A sandboxed frame cannot show a PDF; the file is served with a CSP instead.
       body = html`<iframe src=${contentUrl(f.path)} title=${f.name}></iframe>`;
+    } else if (this.editing?.path === f.path) {
+      body = this.renderEditor(f);
     } else if (this.preview?.path === f.path) {
       body = this.renderPreview(f);
     } else if (MEDIA.has(e)) {
@@ -877,12 +1049,42 @@ export class FilesPage extends LitElement {
           ${this.isMobile ? f.name : f.path.slice(1).split('/').join(' › ')}
         </span>
         <span class="muted size">${formatSize(f.size, this.i18nStore)}</span>
+        ${this.renderEditButtons(f)}
         <a class="download" href=${contentUrl(f.path, true)} download=${f.name} title=${this.t('files.download', 'Download')}>
           ${renderIcon('downloadSimple')}<span class="download-label">${this.t('files.download', 'Download')}</span>
         </a>
       </div>
       ${body}
     `;
+  }
+
+  private renderEditButtons(f: Entry): TemplateResult | typeof nothing {
+    const ed = this.editing;
+    if (ed?.path === f.path) {
+      return html`
+        ${ed.kind === 'markdown' ? html`<alps-icon-btn icon="eye" ?active=${this.editPreview}
+            title=${this.t('files.showPreview', 'Show preview')} @click=${() => this.toggleEditPreview()}></alps-icon-btn>` : nothing}
+        <alps-button variant="text" class="edit-btn" @click=${() => this.stopEdit()}>${this.t('files.doneEditing', 'Close')}</alps-button>
+        <alps-button variant="normal" class="edit-btn" ?disabled=${!ed.dirty || ed.saving} @click=${() => void this.save()}>
+          ${ed.saving ? this.t('files.saving', 'Saving…') : ed.dirty ? this.t('files.save', 'Save') : this.t('files.savedShort', 'Saved')}
+        </alps-button>`;
+    }
+    const p = this.preview;
+    if (p?.path === f.path && p.state === 'ready' && p.kind !== 'docx' && p.etag) {
+      return html`<button class="bar-btn" @click=${() => void this.startEdit()} title=${this.t('files.edit', 'Edit')}>
+        ${renderIcon('pen')}<span class="download-label">${this.t('files.edit', 'Edit')}</span></button>`;
+    }
+    return nothing;
+  }
+
+  private renderEditor(f: Entry): TemplateResult {
+    const ed = this.editing!;
+    const side = ed.kind === 'markdown' && this.editPreview;
+    return html`<div class="edit-area ${side ? 'with-preview' : ''}">
+      <files-text-editor class="edit-pane" .value=${ed.original} language=${ed.kind} ?mono=${ed.kind === 'text'}
+        @change=${() => this.onEditorChange()}></files-text-editor>
+      ${side ? html`<iframe class="edit-preview" title=${f.name} sandbox=${PREVIEW_SANDBOX} .srcdoc=${this.editPreviewDoc}></iframe>` : nothing}
+    </div>`;
   }
 
   private renderPreview(f: Entry): TemplateResult {
@@ -897,8 +1099,9 @@ export class FilesPage extends LitElement {
         </a>
       </div>`;
     }
-    if (p.kind === 'text' && 'text' in p) return html`<pre class="text-view">${p.text}</pre>`;
-    return html`<iframe class="doc-view" title=${f.name} sandbox=${PREVIEW_SANDBOX} .srcdoc=${'srcdoc' in p ? p.srcdoc : ''}></iframe>`;
+    if (p.state !== 'ready') return html``;
+    if (p.kind === 'text') return html`<pre class="text-view">${p.text ?? ''}</pre>`;
+    return html`<iframe class="doc-view" title=${f.name} sandbox=${PREVIEW_SANDBOX} .srcdoc=${p.srcdoc ?? ''}></iframe>`;
   }
 
   private renderMenu(): TemplateResult | typeof nothing {
@@ -971,6 +1174,25 @@ export class FilesPage extends LitElement {
               ${this.t('files.moveHere', 'Move here')}</alps-button>
           </div>
         </ui-modal>` : nothing}
+      ${this.conflictAsk ? html`<ui-confirm
+          heading=${this.t('files.conflictHeading', 'Someone else changed this file')}
+          message=${this.t('files.conflictMessage', 'It was saved by someone else after you opened it, so your changes have not been saved over theirs. Save yours as a copy beside it?')}
+          confirmText=${this.t('files.saveCopy', 'Save as a copy')}
+          @confirm=${() => void this.saveCopy()}
+          @cancel=${() => (this.conflictAsk = false)}></ui-confirm>` : nothing}
+      ${this.discardAsk ? html`<ui-confirm
+          heading=${this.t('files.discardHeading', 'Discard your changes?')}
+          message=${this.t('files.discardMessage', 'The changes to this file have not been saved.')}
+          confirmText=${this.t('files.discard', 'Discard')}
+          isDanger
+          @confirm=${() => {
+            const then = this.discardAsk!;
+            this.discardAsk = null;
+            if (this.editing) this.editing = { ...this.editing, dirty: false };
+            this.editing = null;
+            then();
+          }}
+          @cancel=${() => (this.discardAsk = null)}></ui-confirm>` : nothing}
       ${this.deleteOf ? html`<ui-confirm
           heading=${`${this.t('files.delete', 'Delete')} ${this.deleteOf.name}?`}
           message=${this.deleteOf.isDir
@@ -1342,5 +1564,28 @@ export class FilesPage extends LitElement {
     .move-tree .row .twisty { cursor: pointer; }
     .dialog-error { color: var(--danger-color, #c62828); margin: 8px 0 0; }
     .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+    .bar-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 8px;
+      border: 0;
+      border-radius: var(--radius-sm, 4px);
+      background: transparent;
+      color: var(--accent-color, #005a9e);
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .bar-btn svg { width: 16px; height: 16px; }
+    .bar-btn:hover { background: var(--hover-color, rgba(0, 0, 0, 0.06)); }
+    .bar-btn:focus-visible { outline: 2px solid var(--accent-color, #005a9e); outline-offset: 1px; }
+    .edit-btn { flex-shrink: 0; }
+    .edit-area { flex: 1; display: flex; min-height: 0; }
+    .edit-pane { flex: 1; min-width: 0; }
+    .edit-area.with-preview .edit-pane { border-inline-end: 1px solid var(--border-color, #e5e7eb); }
+    .edit-preview { flex: 1; min-width: 0; border: 0; }
+    .layout.mobile .edit-area.with-preview .edit-pane { display: none; }
   `];
 }

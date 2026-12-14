@@ -51,6 +51,7 @@ func init() {
 		p.POST("/files/folder", handleNewFolder)
 		p.POST("/files/move", handleMove)
 		p.POST("/files/delete", handleDelete)
+		p.POST("/files/save", handleSave)
 		return p.Loader()(s)
 	})
 }
@@ -243,6 +244,10 @@ func handleContent(c *alps.Context) error {
 	h := c.Response.Header()
 	h.Set("Content-Disposition", mime.FormatMediaType(disp, map[string]string{"filename": base}))
 	h.Set("X-Content-Type-Options", "nosniff")
+	// The version read, so an editor can save only over this version.
+	if fi.ETag != "" {
+		h.Set("X-Files-ETag", fi.ETag)
+	}
 	// Browsers refuse to run their PDF viewer in a sandboxed document, so a
 	// PDF gets the restrictive policy without the sandbox directive.
 	csp := "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'"
@@ -475,4 +480,77 @@ func handleDelete(c *alps.Context) error {
 		return davError(err)
 	}
 	return c.NoContent(http.StatusNoContent)
+}
+
+// The largest text an editor saves.
+const maxSave = 8 << 20
+
+// handleSave writes the request body to ?path=, as the text editor saves.
+// With ?etag= it saves only over that version: when someone else has saved
+// since, it answers 409 {"error": "changed"} and writes nothing. With
+// ?create=1 it only makes a new file, answering 409 {"error": "exists"}
+// when the name is taken.
+func handleSave(c *alps.Context) error {
+	p, err := cleanPath(c.QueryParam("path"))
+	if err != nil {
+		return err
+	}
+	if p == "/" || !validName(path.Base(p)) {
+		return alps.NewHTTPError(http.StatusBadRequest, "invalid file name")
+	}
+	etag, create := c.QueryParam("etag"), c.QueryParam("create") == "1"
+	if etag == "" && !create {
+		return alps.NewHTTPError(http.StatusBadRequest, "etag or create required")
+	}
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxSave+1))
+	if err != nil {
+		return alps.NewHTTPError(http.StatusBadRequest, "upload interrupted")
+	}
+	if len(body) > maxSave {
+		return alps.NewHTTPError(http.StatusRequestEntityTooLarge, "file too large")
+	}
+	dc, err := connect(c, listing)
+	if err != nil {
+		return err
+	}
+	ctx := c.Request.Context()
+	opts := &webdav.CreateOptions{}
+	if create {
+		opts.IfNoneMatch = "*"
+	} else {
+		opts.IfMatch = webdav.ConditionalMatch(quoteETag(etag))
+	}
+	wc, err := dc.cl.Create(ctx, dc.serverPath(p, false), opts)
+	if err != nil {
+		return davError(err)
+	}
+	_, copyErr := wc.Write(body)
+	err = wc.Close()
+	if copyErr != nil && err == nil {
+		err = copyErr
+	}
+	var he *webdav.HTTPError
+	if errors.As(err, &he) && he.Code == http.StatusPreconditionFailed {
+		if create {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "exists"})
+		}
+		return c.JSON(http.StatusConflict, map[string]string{"error": "changed"})
+	}
+	if err != nil {
+		return davError(err)
+	}
+	// The version now there, for the next save.
+	newTag := ""
+	if fi, err := dc.cl.Stat(ctx, dc.serverPath(p, false)); err == nil {
+		newTag = fi.ETag
+	}
+	return c.JSON(http.StatusOK, map[string]interface{}{"path": p, "etag": newTag, "size": len(body)})
+}
+
+// quoteETag puts an entity-tag in header form: as Stat gives it, unquoted.
+func quoteETag(t string) string {
+	if strings.HasPrefix(t, `"`) || strings.HasPrefix(t, `W/"`) {
+		return t
+	}
+	return `"` + t + `"`
 }
