@@ -7,7 +7,9 @@ import { fetchWithTimeout } from '../../../frontend/src/utils/fetch-utils';
 import { renderIcon } from '../../../frontend/src/utils/ui';
 import { endBoot, isBooting } from '../../../frontend/src/utils/boot-splash';
 import { announcePageReady } from '../../../frontend/src/utils/page-ready';
+import { isSettingsHash } from '../../../frontend/src/utils/routes';
 import '../../../frontend/src/components/app-header';
+import '../../../frontend/src/components/alps-icon-btn';
 
 /** One row of a folder listing, as GET /files/list answers it. */
 interface Entry {
@@ -52,10 +54,49 @@ function formatSize(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/** The tree's width limits, and where the width and open folders are kept. */
+const TREE_MIN = 180;
+const TREE_MAX = 640;
+const widthKey = (user: string) => `alps_files_tree_width_${user}`;
+const expandedKey = (user: string) => `alps_files_expanded_${user}`;
+
+/** `#/files/<path>`, each segment encoded; `#/files` when no file is open. */
+const FILES_ROUTE = /^#\/files(?:\/(.*))?$/;
+const hashFor = (path: string) =>
+  '#/files' + (path === '/' ? '' : path.split('/').map(encodeURIComponent).join('/'));
+function pathFromHash(hash: string): string | null {
+  const m = FILES_ROUTE.exec(hash);
+  if (!m) return null;
+  if (!m[1]) return '/';
+  try {
+    return '/' + m[1].split('/').filter(Boolean).map(decodeURIComponent).join('/');
+  } catch {
+    return '/';
+  }
+}
+const parentOf = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/';
+
+function readStored<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw === null ? fallback : (JSON.parse(raw) as T);
+  } catch {
+    return fallback;
+  }
+}
+function writeStored(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage full or blocked: the setting just isn't kept */
+  }
+}
+
 /**
  * The Files tab: a dense folder tree on the left, the open file on the right,
  * as an editor's explorer. Clicking a folder only opens or closes it; only a
- * file replaces what the right side shows.
+ * file replaces what the right side shows. On a phone the two are levels, as
+ * in Messages: the tree, then the file with a back arrow.
  */
 @customElement('files-page')
 export class FilesPage extends LitElement {
@@ -72,6 +113,14 @@ export class FilesPage extends LitElement {
   @state() private expanded = new Set<string>(['/']);
   @state() private openFile: Entry | null = null;
   @state() private focused = '';
+  @state() private treeWidth = 300;
+  @state() private dragging = false;
+  @state() private isMobile = window.innerWidth <= 768;
+
+  /** Whose width and open folders were read in; see restoreFor. */
+  private restoredFor = '';
+  /** Whether the open file's address was pushed by this page, so Back can pop it. */
+  private pushedFile = false;
 
   get username() {
     return this.settingsStore?.getState().loginUsername || '';
@@ -79,15 +128,42 @@ export class FilesPage extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
+    window.addEventListener('hashchange', this.onHashChange);
+    window.addEventListener('resize', this.onResize);
+    this.restoreFor(this.username);
     if (!this.listings.has('/')) void this.load('/');
+    void this.onHashChange();
   }
+
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    window.removeEventListener('hashchange', this.onHashChange);
+    window.removeEventListener('resize', this.onResize);
+  }
+
+  private restoreFor(user: string) {
+    if (!user || user === this.restoredFor) return;
+    this.restoredFor = user;
+    this.treeWidth = Math.min(TREE_MAX, Math.max(TREE_MIN, readStored(widthKey(user), 300)));
+    const open = readStored<string[]>(expandedKey(user), []);
+    this.expanded = new Set(['/', ...open]);
+    for (const p of open) if (!this.listings.has(p)) void this.load(p);
+  }
+
+  private saveExpanded() {
+    if (this.username) writeStored(expandedKey(this.username), [...this.expanded].filter((p) => p !== '/'));
+  }
+
+  private onResize = () => {
+    this.isMobile = window.innerWidth <= 768;
+  };
 
   private t(key: string, fallback: string) {
     const v = this.i18nStore?.t(key);
     return v && v !== key ? v : fallback;
   }
 
-  private async load(path: string) {
+  private async load(path: string): Promise<Listing> {
     this.listings = new Map(this.listings).set(path, { state: 'loading' });
     let next: Listing = { state: 'error' };
     try {
@@ -102,11 +178,79 @@ export class FilesPage extends LitElement {
       announcePageReady(this);
       if (isBooting()) endBoot();
     }
+    return next;
   }
 
-  private toggle(dir: Entry) {
+  /** A folder's listing, read now if it was never read or failed. */
+  private async listing(path: string): Promise<Listing> {
+    const l = this.listings.get(path);
+    if (l && l.state === 'ready') return l;
+    return this.load(path);
+  }
+
+  // ---- the address: #/files/<path of the open file> ----
+
+  private onHashChange = async () => {
+    const hash = window.location.hash;
+    if (isSettingsHash(hash)) return;
+    const path = pathFromHash(hash);
+    if (path === null) return; // another page's address
+    if (path === '/') {
+      this.openFile = null;
+      this.pushedFile = false;
+      return;
+    }
+    if (this.openFile?.path === path) return;
+    // Open every folder above the file, then find the file in its folder.
     const expanded = new Set(this.expanded);
-    if (expanded.has(dir.path)) {
+    let dir = parentOf(path);
+    const chain: string[] = [];
+    while (dir !== '/') {
+      chain.unshift(dir);
+      dir = parentOf(dir);
+    }
+    chain.forEach((d) => expanded.add(d));
+    this.expanded = expanded;
+    this.saveExpanded();
+    for (const d of ['/', ...chain]) await this.listing(d);
+    const l = this.listings.get(parentOf(path));
+    const entry = l?.state === 'ready' ? l.entries.find((e) => e.path === path && !e.isDir) : undefined;
+    if (pathFromHash(window.location.hash) !== path) return; // moved on meanwhile
+    this.openFile = entry ?? null;
+    if (entry) {
+      this.focused = entry.path;
+      await this.updateComplete;
+      this.focusedRow()?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  private open(file: Entry) {
+    this.focused = file.path;
+    if (this.openFile?.path === file.path) return;
+    this.openFile = file;
+    // Desktop swaps the file in place; a phone moves to it, so Back returns.
+    if (this.isMobile || !this.pushedFile) {
+      window.location.hash = hashFor(file.path);
+      this.pushedFile = true;
+    } else {
+      history.replaceState(history.state, '', hashFor(file.path));
+    }
+  }
+
+  private back() {
+    if (this.pushedFile) {
+      history.back();
+    } else {
+      window.location.hash = '#/files';
+    }
+  }
+
+  // ---- the tree ----
+
+  private toggle(dir: Entry, force?: boolean) {
+    const expanded = new Set(this.expanded);
+    const willOpen = force ?? !expanded.has(dir.path);
+    if (!willOpen) {
       expanded.delete(dir.path);
     } else {
       expanded.add(dir.path);
@@ -115,12 +259,99 @@ export class FilesPage extends LitElement {
     }
     this.expanded = expanded;
     this.focused = dir.path;
+    this.saveExpanded();
   }
 
-  private open(file: Entry) {
-    this.openFile = file;
-    this.focused = file.path;
+  /** The rows on screen, top to bottom, with each one's parent folder. */
+  private visibleRows(): { entry: Entry; parent: string }[] {
+    const out: { entry: Entry; parent: string }[] = [];
+    const walk = (path: string) => {
+      const l = this.listings.get(path);
+      if (l?.state !== 'ready') return;
+      for (const e of l.entries) {
+        out.push({ entry: e, parent: path });
+        if (e.isDir && this.expanded.has(e.path)) walk(e.path);
+      }
+    };
+    walk('/');
+    return out;
   }
+
+  private focusedRow(): HTMLElement | null {
+    return this.renderRoot.querySelector('.row.focused');
+  }
+
+  private onTreeKey(ev: KeyboardEvent) {
+    const rows = this.visibleRows();
+    if (!rows.length) return;
+    let i = rows.findIndex((r) => r.entry.path === this.focused);
+    const cur = i >= 0 ? rows[i] : null;
+    const go = (j: number) => {
+      const r = rows[Math.max(0, Math.min(rows.length - 1, j))];
+      this.focused = r.entry.path;
+    };
+    switch (ev.key) {
+      case 'ArrowDown': go(i + 1); break;
+      case 'ArrowUp': go(i < 0 ? 0 : i - 1); break;
+      case 'Home': go(0); break;
+      case 'End': go(rows.length - 1); break;
+      case 'ArrowRight':
+        if (!cur) { go(0); break; }
+        if (cur.entry.isDir && !this.expanded.has(cur.entry.path)) this.toggle(cur.entry, true);
+        else if (cur.entry.isDir && rows[i + 1]?.parent === cur.entry.path) go(i + 1);
+        break;
+      case 'ArrowLeft':
+        if (!cur) break;
+        if (cur.entry.isDir && this.expanded.has(cur.entry.path)) this.toggle(cur.entry, false);
+        else if (cur.parent !== '/') this.focused = cur.parent;
+        break;
+      case 'Enter':
+      case ' ':
+        if (!cur) break;
+        if (cur.entry.isDir) this.toggle(cur.entry);
+        else this.open(cur.entry);
+        break;
+      default:
+        return;
+    }
+    ev.preventDefault();
+    void this.updateComplete.then(() => this.focusedRow()?.scrollIntoView({ block: 'nearest' }));
+  }
+
+  // ---- the divider ----
+
+  private startDrag(ev: PointerEvent) {
+    ev.preventDefault();
+    const handle = ev.currentTarget as HTMLElement;
+    handle.setPointerCapture(ev.pointerId);
+    const startX = ev.clientX;
+    const startW = this.treeWidth;
+    const rtl = getComputedStyle(this).direction === 'rtl' ? -1 : 1;
+    this.dragging = true;
+    const move = (e: PointerEvent) => {
+      this.treeWidth = Math.min(TREE_MAX, Math.max(TREE_MIN, startW + (e.clientX - startX) * rtl));
+    };
+    const up = () => {
+      this.dragging = false;
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      handle.removeEventListener('pointercancel', up);
+      if (this.username) writeStored(widthKey(this.username), this.treeWidth);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', up);
+  }
+
+  private onDividerKey(ev: KeyboardEvent) {
+    const step = ev.key === 'ArrowLeft' ? -16 : ev.key === 'ArrowRight' ? 16 : 0;
+    if (!step) return;
+    ev.preventDefault();
+    this.treeWidth = Math.min(TREE_MAX, Math.max(TREE_MIN, this.treeWidth + step));
+    if (this.username) writeStored(widthKey(this.username), this.treeWidth);
+  }
+
+  // ---- rendering ----
 
   private renderChildren(path: string, depth: number): TemplateResult | typeof nothing {
     const l = this.listings.get(path);
@@ -144,7 +375,9 @@ export class FilesPage extends LitElement {
       <div
         class=${classes}
         role="treeitem"
+        aria-level=${depth + 1}
         aria-expanded=${e.isDir ? String(open) : nothing}
+        aria-selected=${this.openFile?.path === e.path ? 'true' : 'false'}
         title=${e.name}
         style="padding-inline-start: ${8 + depth * 12}px"
         @click=${() => (e.isDir ? this.toggle(e) : this.open(e))}
@@ -179,15 +412,22 @@ export class FilesPage extends LitElement {
       body = html`<div class="placeholder">
         <span class="big-icon">${renderIcon(fileIcon(f.name))}</span>
         <div>${this.t('files.noPreview', 'No preview for this kind of file')}</div>
+        <a class="download big" href=${contentUrl(f.path, true)} download=${f.name}>
+          ${renderIcon('downloadSimple')}<span>${this.t('files.download', 'Download')}</span>
+        </a>
       </div>`;
     }
     return html`
       <div class="viewer-bar">
-        <span class="icon">${renderIcon(fileIcon(f.name))}</span>
-        <span class="viewer-path" title=${f.path}>${f.path.slice(1).split('/').join(' › ')}</span>
-        <span class="muted">${formatSize(f.size)}</span>
-        <a class="download" href=${contentUrl(f.path, true)} download=${f.name}>
-          ${renderIcon('downloadSimple')}<span>${this.t('files.download', 'Download')}</span>
+        ${this.isMobile
+          ? html`<alps-icon-btn class="back" icon="arrowLeft" title=${this.t('files.back', 'Back to files')} @click=${() => this.back()}></alps-icon-btn>`
+          : html`<span class="icon">${renderIcon(fileIcon(f.name))}</span>`}
+        <span class="viewer-path" title=${f.path}>
+          ${this.isMobile ? f.name : f.path.slice(1).split('/').join(' › ')}
+        </span>
+        <span class="muted size">${formatSize(f.size)}</span>
+        <a class="download" href=${contentUrl(f.path, true)} download=${f.name} title=${this.t('files.download', 'Download')}>
+          ${renderIcon('downloadSimple')}<span class="download-label">${this.t('files.download', 'Download')}</span>
         </a>
       </div>
       ${body}
@@ -195,13 +435,25 @@ export class FilesPage extends LitElement {
   }
 
   render() {
+    this.restoreFor(this.username);
+    const reading = this.isMobile && !!this.openFile;
     return html`
-      <app-header currentTab="files" .username=${this.username}></app-header>
-      <div class="layout">
-        <nav class="tree" role="tree" aria-label=${this.t('navigation.files', 'Files')}>
+      <app-header currentTab="files" .username=${this.username} .isMobile=${this.isMobile}></app-header>
+      <div class="layout ${this.isMobile ? 'mobile' : ''} ${reading ? 'reading' : ''} ${this.dragging ? 'dragging' : ''}"
+           style=${this.isMobile ? '' : `--tree-width: ${this.treeWidth}px`}>
+        <nav class="tree" role="tree" tabindex="0" aria-label=${this.t('navigation.files', 'Files')}
+             @keydown=${this.onTreeKey}
+             @focus=${() => { if (!this.focused) this.focused = this.visibleRows()[0]?.entry.path ?? ''; }}>
           <div class="tree-heading">${this.t('files.teamFolder', 'Team folder')}</div>
           ${this.renderChildren('/', 0)}
         </nav>
+        ${this.isMobile ? nothing : html`
+          <div class="divider ${this.dragging ? 'dragging' : ''}" role="separator" aria-orientation="vertical"
+               aria-valuemin=${TREE_MIN} aria-valuemax=${TREE_MAX} aria-valuenow=${this.treeWidth} tabindex="0"
+               aria-label=${this.t('files.resize', 'Resize the folder list')}
+               @pointerdown=${this.startDrag} @keydown=${this.onDividerKey}
+               @dblclick=${() => { this.treeWidth = 300; if (this.username) writeStored(widthKey(this.username), 300); }}></div>
+        `}
         <main class="viewer">${this.renderViewer()}</main>
       </div>
     `;
@@ -223,7 +475,7 @@ export class FilesPage extends LitElement {
       min-height: 0;
     }
     .tree {
-      width: 300px;
+      width: var(--tree-width, 300px);
       flex-shrink: 0;
       overflow: auto;
       border-inline-end: var(--pane-border-width, 1px) solid var(--border-color, #e5e7eb);
@@ -282,6 +534,51 @@ export class FilesPage extends LitElement {
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .tree:focus { outline: none; }
+    .tree:focus-visible .row.focused {
+      outline-color: var(--accent-color, #005a9e);
+    }
+    .row.focused { outline-color: transparent; }
+    .tree:focus-within .row.focused {
+      outline: 1px solid color-mix(in srgb, var(--accent-color, #005a9e) 60%, transparent);
+    }
+    /* The divider: a 4px handle over the tree's edge, lit while hovered or dragged. */
+    .divider {
+      width: 6px;
+      margin-inline: -3px;
+      flex-shrink: 0;
+      cursor: col-resize;
+      position: relative;
+      z-index: 5;
+      touch-action: none;
+    }
+    .divider::after {
+      content: '';
+      position: absolute;
+      inset-block: 0;
+      inset-inline-start: 2px;
+      width: 2px;
+      background: transparent;
+      transition: background 0.15s;
+    }
+    .divider:hover::after, .divider.dragging::after, .divider:focus-visible::after {
+      background: var(--accent-color, #005a9e);
+    }
+    .divider:focus { outline: none; }
+    .layout.dragging { cursor: col-resize; user-select: none; }
+    .layout.dragging iframe { pointer-events: none; }
+    /* A phone: the tree, or the open file, never both. */
+    .layout.mobile .tree {
+      width: 100%;
+      border-inline-end: 0;
+      font-size: 15px;
+    }
+    .layout.mobile .row { height: 36px; }
+    .layout.mobile .viewer { display: none; }
+    .layout.mobile.reading .tree { display: none; }
+    .layout.mobile.reading .viewer { display: flex; }
+    .layout.mobile .download-label { display: none; }
+    .layout.mobile .viewer-bar { padding-inline: 4px 12px; height: 44px; }
     .viewer {
       flex: 1;
       min-width: 0;
@@ -340,5 +637,10 @@ export class FilesPage extends LitElement {
       color: var(--text-muted);
     }
     .big-icon svg { width: 48px; height: 48px; }
+    .download.big {
+      padding: 8px 14px;
+      border: 1px solid var(--border-color, #e5e7eb);
+      border-radius: var(--btn-radius, 6px);
+    }
   `;
 }

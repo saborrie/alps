@@ -1,0 +1,237 @@
+import{C as e,d as t,l as n,m as r,v as i,x as a,y as o}from"./lit-L0IAGrW1.js";import{a as s,t as c,x as l}from"./alps-button-cyEBBpy5.js";import{p as u}from"./settings-store-rJEh0XRI.js";import{i as d}from"./fetch-utils-DWex4R_v.js";import{c as f,f as p,l as m,r as h}from"./index-BrJYmac4.js";var g=(e,t=!1)=>`/files/content?path=${encodeURIComponent(e)}${t?`&download=1`:``}`,_=e=>e.slice(e.lastIndexOf(`.`)+1).toLowerCase(),v=new Set([`png`,`jpg`,`jpeg`,`gif`,`webp`]),y=new Set([`pdf`,`txt`,`log`,`csv`,`md`,`markdown`]),b=new Set([`mp3`,`ogg`,`mp4`,`webm`]);function x(e){let t=_(e);return v.has(t)||t===`svg`||t===`heic`?`image`:t===`pdf`?`filePdf`:[`doc`,`docx`,`odt`,`rtf`].includes(t)?`fileDoc`:[`xls`,`xlsx`,`ods`,`csv`].includes(t)?`fileXls`:[`ppt`,`pptx`,`odp`].includes(t)?`filePpt`:[`zip`,`7z`,`gz`,`tar`,`rar`].includes(t)?`fileArchive`:[`mp3`,`ogg`,`wav`,`m4a`].includes(t)?`fileAudio`:[`mp4`,`webm`,`mov`,`avi`].includes(t)?`fileVideo`:[`txt`,`md`,`markdown`,`log`].includes(t)?`fileText`:`file`}function S(e){return e<1024?`${e} B`:e<1048576?`${(e/1024).toFixed(0)} KB`:`${(e/1024/1024).toFixed(1)} MB`}var C=180,w=640,T=e=>`alps_files_tree_width_${e}`,E=e=>`alps_files_expanded_${e}`,D=/^#\/files(?:\/(.*))?$/,O=e=>`#/files`+(e===`/`?``:e.split(`/`).map(encodeURIComponent).join(`/`));function k(e){let t=D.exec(e);if(!t)return null;if(!t[1])return`/`;try{return`/`+t[1].split(`/`).filter(Boolean).map(decodeURIComponent).join(`/`)}catch{return`/`}}var A=e=>e.slice(0,e.lastIndexOf(`/`))||`/`;function j(e,t){try{let n=localStorage.getItem(e);return n===null?t:JSON.parse(n)}catch{return t}}function M(e,t){try{localStorage.setItem(e,JSON.stringify(t))}catch{}}var N=class extends i{constructor(...e){super(...e),this.pageReady=!1,this.listings=new Map,this.expanded=new Set([`/`]),this.openFile=null,this.focused=``,this.treeWidth=300,this.dragging=!1,this.isMobile=window.innerWidth<=768,this.restoredFor=``,this.pushedFile=!1,this.onResize=()=>{this.isMobile=window.innerWidth<=768},this.onHashChange=async()=>{let e=window.location.hash;if(p(e))return;let t=k(e);if(t===null)return;if(t===`/`){this.openFile=null,this.pushedFile=!1;return}if(this.openFile?.path===t)return;let n=new Set(this.expanded),r=A(t),i=[];for(;r!==`/`;)i.unshift(r),r=A(r);i.forEach(e=>n.add(e)),this.expanded=n,this.saveExpanded();for(let e of[`/`,...i])await this.listing(e);let a=this.listings.get(A(t)),o=a?.state===`ready`?a.entries.find(e=>e.path===t&&!e.isDir):void 0;k(window.location.hash)===t&&(this.openFile=o??null,o&&(this.focused=o.path,await this.updateComplete,this.focusedRow()?.scrollIntoView({block:`nearest`})))}}get username(){return this.settingsStore?.getState().loginUsername||``}connectedCallback(){super.connectedCallback(),window.addEventListener(`hashchange`,this.onHashChange),window.addEventListener(`resize`,this.onResize),this.restoreFor(this.username),this.listings.has(`/`)||this.load(`/`),this.onHashChange()}disconnectedCallback(){super.disconnectedCallback(),window.removeEventListener(`hashchange`,this.onHashChange),window.removeEventListener(`resize`,this.onResize)}restoreFor(e){if(!e||e===this.restoredFor)return;this.restoredFor=e,this.treeWidth=Math.min(w,Math.max(C,j(T(e),300)));let t=j(E(e),[]);this.expanded=new Set([`/`,...t]);for(let e of t)this.listings.has(e)||this.load(e)}saveExpanded(){this.username&&M(E(this.username),[...this.expanded].filter(e=>e!==`/`))}t(e,t){let n=this.i18nStore?.t(e);return n&&n!==e?n:t}async load(e){this.listings=new Map(this.listings).set(e,{state:`loading`});let t={state:`error`};try{let n=await d(`/files/list?path=${encodeURIComponent(e)}`);n.ok&&(t={state:`ready`,entries:(await n.json()).entries})}catch(e){console.error(`files: listing failed`,e)}return this.listings=new Map(this.listings).set(e,t),e===`/`&&!this.pageReady&&(this.pageReady=!0,h(this),m()&&f()),t}async listing(e){let t=this.listings.get(e);return t&&t.state===`ready`?t:this.load(e)}open(e){this.focused=e.path,this.openFile?.path!==e.path&&(this.openFile=e,this.isMobile||!this.pushedFile?(window.location.hash=O(e.path),this.pushedFile=!0):history.replaceState(history.state,``,O(e.path)))}back(){this.pushedFile?history.back():window.location.hash=`#/files`}toggle(e,t){let n=new Set(this.expanded);if(!(t??!n.has(e.path)))n.delete(e.path);else{n.add(e.path);let t=this.listings.get(e.path);t&&t.state!==`error`||this.load(e.path)}this.expanded=n,this.focused=e.path,this.saveExpanded()}visibleRows(){let e=[],t=n=>{let r=this.listings.get(n);if(r?.state===`ready`)for(let i of r.entries)e.push({entry:i,parent:n}),i.isDir&&this.expanded.has(i.path)&&t(i.path)};return t(`/`),e}focusedRow(){return this.renderRoot.querySelector(`.row.focused`)}onTreeKey(e){let t=this.visibleRows();if(!t.length)return;let n=t.findIndex(e=>e.entry.path===this.focused),r=n>=0?t[n]:null,i=e=>{let n=t[Math.max(0,Math.min(t.length-1,e))];this.focused=n.entry.path};switch(e.key){case`ArrowDown`:i(n+1);break;case`ArrowUp`:i(n<0?0:n-1);break;case`Home`:i(0);break;case`End`:i(t.length-1);break;case`ArrowRight`:if(!r){i(0);break}r.entry.isDir&&!this.expanded.has(r.entry.path)?this.toggle(r.entry,!0):r.entry.isDir&&t[n+1]?.parent===r.entry.path&&i(n+1);break;case`ArrowLeft`:if(!r)break;r.entry.isDir&&this.expanded.has(r.entry.path)?this.toggle(r.entry,!1):r.parent!==`/`&&(this.focused=r.parent);break;case`Enter`:case` `:if(!r)break;r.entry.isDir?this.toggle(r.entry):this.open(r.entry);break;default:return}e.preventDefault(),this.updateComplete.then(()=>this.focusedRow()?.scrollIntoView({block:`nearest`}))}startDrag(e){e.preventDefault();let t=e.currentTarget;t.setPointerCapture(e.pointerId);let n=e.clientX,r=this.treeWidth,i=getComputedStyle(this).direction===`rtl`?-1:1;this.dragging=!0;let a=e=>{this.treeWidth=Math.min(w,Math.max(C,r+(e.clientX-n)*i))},o=()=>{this.dragging=!1,t.removeEventListener(`pointermove`,a),t.removeEventListener(`pointerup`,o),t.removeEventListener(`pointercancel`,o),this.username&&M(T(this.username),this.treeWidth)};t.addEventListener(`pointermove`,a),t.addEventListener(`pointerup`,o),t.addEventListener(`pointercancel`,o)}onDividerKey(e){let t=e.key===`ArrowLeft`?-16:e.key===`ArrowRight`?16:0;t&&(e.preventDefault(),this.treeWidth=Math.min(w,Math.max(C,this.treeWidth+t)),this.username&&M(T(this.username),this.treeWidth))}renderChildren(e,t){let n=this.listings.get(e),r=`padding-inline-start: ${8+t*12}px`;return!n||n.state===`loading`?a`<div class="row muted" style=${r}>${this.t(`files.loading`,`Loading…`)}</div>`:n.state===`error`?a`<div class="row error" style=${r}>${this.t(`files.loadFailed`,`Could not load this folder`)}</div>`:n.entries.length?a`${n.entries.map(e=>this.renderEntry(e,t))}`:t===0?a`<div class="row muted" style=${r}>${this.t(`files.empty`,`Empty folder`)}</div>`:o}renderEntry(e,t){let n=e.isDir&&this.expanded.has(e.path),r=[`row`,e.path===this.focused?`focused`:``,this.openFile?.path===e.path?`active`:``].join(` `);return a`
+      <div
+        class=${r}
+        role="treeitem"
+        aria-level=${t+1}
+        aria-expanded=${e.isDir?String(n):o}
+        aria-selected=${this.openFile?.path===e.path?`true`:`false`}
+        title=${e.name}
+        style="padding-inline-start: ${8+t*12}px"
+        @click=${()=>e.isDir?this.toggle(e):this.open(e)}
+      >
+        <span class="twisty">${e.isDir?l(n?`caretDown`:`caretRight`):o}</span>
+        <span class="icon">${l(e.isDir?n?`folderOpen`:`folder`:x(e.name))}</span>
+        <span class="name">${e.name}</span>
+      </div>
+      ${n?this.renderChildren(e.path,t+1):o}
+    `}renderViewer(){let e=this.openFile;if(!e)return a`<div class="placeholder">${this.t(`files.selectFile`,`Select a file to view it here`)}</div>`;let t=_(e.name),n;return n=v.has(t)?a`<div class="image-wrap"><img src=${g(e.path)} alt=${e.name} /></div>`:y.has(t)?t===`pdf`?a`<iframe src=${g(e.path)} title=${e.name}></iframe>`:a`<iframe src=${g(e.path)} title=${e.name} sandbox="allow-downloads"></iframe>`:b.has(t)?t===`mp3`||t===`ogg`?a`<div class="image-wrap"><audio controls src=${g(e.path)}></audio></div>`:a`<div class="image-wrap"><video controls src=${g(e.path)}></video></div>`:a`<div class="placeholder">
+        <span class="big-icon">${l(x(e.name))}</span>
+        <div>${this.t(`files.noPreview`,`No preview for this kind of file`)}</div>
+        <a class="download big" href=${g(e.path,!0)} download=${e.name}>
+          ${l(`downloadSimple`)}<span>${this.t(`files.download`,`Download`)}</span>
+        </a>
+      </div>`,a`
+      <div class="viewer-bar">
+        ${this.isMobile?a`<alps-icon-btn class="back" icon="arrowLeft" title=${this.t(`files.back`,`Back to files`)} @click=${()=>this.back()}></alps-icon-btn>`:a`<span class="icon">${l(x(e.name))}</span>`}
+        <span class="viewer-path" title=${e.path}>
+          ${this.isMobile?e.name:e.path.slice(1).split(`/`).join(` › `)}
+        </span>
+        <span class="muted size">${S(e.size)}</span>
+        <a class="download" href=${g(e.path,!0)} download=${e.name} title=${this.t(`files.download`,`Download`)}>
+          ${l(`downloadSimple`)}<span class="download-label">${this.t(`files.download`,`Download`)}</span>
+        </a>
+      </div>
+      ${n}
+    `}render(){this.restoreFor(this.username);let e=this.isMobile&&!!this.openFile;return a`
+      <app-header currentTab="files" .username=${this.username} .isMobile=${this.isMobile}></app-header>
+      <div class="layout ${this.isMobile?`mobile`:``} ${e?`reading`:``} ${this.dragging?`dragging`:``}"
+           style=${this.isMobile?``:`--tree-width: ${this.treeWidth}px`}>
+        <nav class="tree" role="tree" tabindex="0" aria-label=${this.t(`navigation.files`,`Files`)}
+             @keydown=${this.onTreeKey}
+             @focus=${()=>{this.focused||=this.visibleRows()[0]?.entry.path??``}}>
+          <div class="tree-heading">${this.t(`files.teamFolder`,`Team folder`)}</div>
+          ${this.renderChildren(`/`,0)}
+        </nav>
+        ${this.isMobile?o:a`
+          <div class="divider ${this.dragging?`dragging`:``}" role="separator" aria-orientation="vertical"
+               aria-valuemin=${C} aria-valuemax=${w} aria-valuenow=${this.treeWidth} tabindex="0"
+               aria-label=${this.t(`files.resize`,`Resize the folder list`)}
+               @pointerdown=${this.startDrag} @keydown=${this.onDividerKey}
+               @dblclick=${()=>{this.treeWidth=300,this.username&&M(T(this.username),300)}}></div>
+        `}
+        <main class="viewer">${this.renderViewer()}</main>
+      </div>
+    `}static{this.styles=e`
+    :host {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+      overflow: clip;
+      background: var(--bg-primary, #fff);
+      color: var(--text-primary);
+    }
+    .layout {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+    }
+    .tree {
+      width: var(--tree-width, 300px);
+      flex-shrink: 0;
+      overflow: auto;
+      border-inline-end: var(--pane-border-width, 1px) solid var(--border-color, #e5e7eb);
+      background: var(--pane-bg, var(--bg-primary, #fff));
+      font-size: 13px;
+      padding-block: 4px;
+      user-select: none;
+    }
+    .tree-heading {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      padding: 6px 12px 4px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding-inline-end: 8px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .row:hover {
+      background: var(--hover-color, rgba(0, 0, 0, 0.05));
+    }
+    .row.active {
+      background: color-mix(in srgb, var(--accent-color, #005a9e) 14%, transparent);
+    }
+    .row.focused {
+      outline: 1px solid color-mix(in srgb, var(--accent-color, #005a9e) 50%, transparent);
+      outline-offset: -1px;
+    }
+    .row.muted, .muted {
+      color: var(--text-muted);
+      cursor: default;
+    }
+    .row.error {
+      color: var(--warning, #b45309);
+      cursor: default;
+    }
+    .twisty, .icon {
+      display: inline-flex;
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+    }
+    .twisty svg { width: 12px; height: 12px; }
+    .icon svg { width: 16px; height: 16px; }
+    .name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tree:focus { outline: none; }
+    .tree:focus-visible .row.focused {
+      outline-color: var(--accent-color, #005a9e);
+    }
+    .row.focused { outline-color: transparent; }
+    .tree:focus-within .row.focused {
+      outline: 1px solid color-mix(in srgb, var(--accent-color, #005a9e) 60%, transparent);
+    }
+    /* The divider: a 4px handle over the tree's edge, lit while hovered or dragged. */
+    .divider {
+      width: 6px;
+      margin-inline: -3px;
+      flex-shrink: 0;
+      cursor: col-resize;
+      position: relative;
+      z-index: 5;
+      touch-action: none;
+    }
+    .divider::after {
+      content: '';
+      position: absolute;
+      inset-block: 0;
+      inset-inline-start: 2px;
+      width: 2px;
+      background: transparent;
+      transition: background 0.15s;
+    }
+    .divider:hover::after, .divider.dragging::after, .divider:focus-visible::after {
+      background: var(--accent-color, #005a9e);
+    }
+    .divider:focus { outline: none; }
+    .layout.dragging { cursor: col-resize; user-select: none; }
+    .layout.dragging iframe { pointer-events: none; }
+    /* A phone: the tree, or the open file, never both. */
+    .layout.mobile .tree {
+      width: 100%;
+      border-inline-end: 0;
+      font-size: 15px;
+    }
+    .layout.mobile .row { height: 36px; }
+    .layout.mobile .viewer { display: none; }
+    .layout.mobile.reading .tree { display: none; }
+    .layout.mobile.reading .viewer { display: flex; }
+    .layout.mobile .download-label { display: none; }
+    .layout.mobile .viewer-bar { padding-inline: 4px 12px; height: 44px; }
+    .viewer {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .viewer-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 36px;
+      padding-inline: 12px;
+      border-bottom: 1px solid var(--border-color, #e5e7eb);
+      font-size: 13px;
+    }
+    .viewer-path {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .download {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--accent-color, #005a9e);
+      text-decoration: none;
+    }
+    .download svg { width: 16px; height: 16px; }
+    iframe {
+      flex: 1;
+      border: 0;
+      width: 100%;
+      background: #fff;
+    }
+    .image-wrap {
+      flex: 1;
+      overflow: auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .image-wrap img, .image-wrap video {
+      max-width: 100%;
+      max-height: 100%;
+    }
+    .placeholder {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+    }
+    .big-icon svg { width: 48px; height: 48px; }
+    .download.big {
+      padding: 8px 14px;
+      border: 1px solid var(--border-color, #e5e7eb);
+      border-radius: var(--btn-radius, 6px);
+    }
+  `}};c([r({context:s})],N.prototype,`i18nStore`,void 0),c([r({context:u})],N.prototype,`settingsStore`,void 0),c([n()],N.prototype,`listings`,void 0),c([n()],N.prototype,`expanded`,void 0),c([n()],N.prototype,`openFile`,void 0),c([n()],N.prototype,`focused`,void 0),c([n()],N.prototype,`treeWidth`,void 0),c([n()],N.prototype,`dragging`,void 0),c([n()],N.prototype,`isMobile`,void 0),N=c([t(`files-page`)],N);export{N as FilesPage};

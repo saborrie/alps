@@ -9,6 +9,8 @@ export default {
         empty: 'Empty folder',
         selectFile: 'Select a file to view it here',
         noPreview: 'No preview for this kind of file',
-        download: 'Download'
+        download: 'Download',
+        back: 'Back to files',
+        resize: 'Resize the folder list'
     }
 };
